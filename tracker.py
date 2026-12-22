@@ -25,7 +25,7 @@ import json, os, re, shutil, subprocess, sys, time, glob, threading
 import encodings.idna, hashlib, http.server, shutil, socket, socketserver, traceback
 import urllib.error, urllib.parse, urllib.request, webbrowser
 
-VERSION = "1.1.0"  # bump, then publish a release tagged v<VERSION>
+VERSION = "1.1.1"  # bump, then publish a release tagged v<VERSION>
 REPO = "Rajibsigdel12345/work-tracker"
 
 FROZEN = getattr(sys, "frozen", False)  # built into an exe by PyInstaller
@@ -1671,6 +1671,21 @@ def _need_git():
     os._exit(1)
 
 
+def _window_open():
+    """True while a browser still runs on our window profile. Chromium on Windows
+    holds "lockfile" there and removes it on exit."""
+    return os.name == "nt" and os.path.exists(os.path.join(HERE, "window-profile", "lockfile"))
+
+
+def _log_exit(why):
+    # the app exe has no console: leave a trace of why the server went away
+    try:
+        with open(os.path.join(HERE, "worker.log"), "a", encoding="utf-8") as f:
+            f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] app server exiting: {why}\n")
+    except OSError:
+        pass
+
+
 def app(port=0):
     """The one-click entry point: dashboard server + its own window in ONE process.
     Closing the window ends the program (the server dies with it). Always its own
@@ -1716,9 +1731,15 @@ def app(port=0):
                                 "--no-first-run", "--no-default-browser-check",
                                 "--disable-extensions", "--disable-sync"])
         win.wait()
-        if time.time() - t0 > 5:  # a quick return = Edge handed the window to a running instance
+        # Edge can relaunch itself or hand off to a running instance, so the process
+        # we started ending does not mean the window closed: ask the profile
+        time.sleep(3)
+        while _window_open():
+            time.sleep(2)
+        if os.name == "nt" or time.time() - t0 > 8:  # elsewhere a quick return = handed off
             while _analyze_running:  # let a running analysis finish and save
                 time.sleep(2)
+            _log_exit("window closed")
             apply_update()
             os._exit(0)
         while True:  # keep serving that window; the heartbeat watchdog ends us when it closes
@@ -1741,7 +1762,8 @@ def serve(port=8420):
         # 90s: Chrome throttles background-tab timers to ~1/min, so keep a margin
         while True:
             time.sleep(10)
-            if time.time() - _last_alive > 90 and not _analyze_running:
+            if time.time() - _last_alive > 90 and not _analyze_running and not _window_open():
+                _log_exit("no heartbeat from the dashboard")
                 print("dashboard closed — exiting", flush=True)
                 apply_update()
                 os._exit(0)
