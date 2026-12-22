@@ -117,6 +117,24 @@ open(os.path.join(e, "three"), "w").write("three, resolved differently"); g("add
 rec = t.scan_repo({"path": e, "repo": "envs"})
 assert [i["on"] for i in rec["items"] if i["subject"] == "three" and "feature" in i["branches"]] == [["uat"]], rec["items"]
 
+# an unchanged repo reuses the previous lists; any ref or setting change rescans
+info = {"path": e, "repo": "envs"}
+first = t.scan_repo(info)
+assert t.scan_repo(info, prev=first)["items"] is first["items"]
+g("branch", "extra", "feature")
+second = t.scan_repo(info, prev=first)
+assert second["items"] is not first["items"] and second["scan_key"] != first["scan_key"]
+t.load_config = lambda: {"source": "local", "base_branch": "auto", "env_branches": "uat"}
+assert t.scan_repo(info, prev=second)["envs"] == ["uat"]
+real_git = t.git
+def slow(repo, *a, **k):
+    if "--cherry-pick" in a:
+        raise subprocess.TimeoutExpired("git", 1)
+    return real_git(repo, *a, **k)
+t.git = slow
+assert "scan_key" not in t.scan_repo(info)  # a fallback result is never cached
+t.git = real_git
+
 # a custom environment name is long-lived too, not one more feature branch
 os.makedirs(os.path.join(tmp, "custom"))
 with open(os.path.join(tmp, "custom", "config.json"), "w") as f:

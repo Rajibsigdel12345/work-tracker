@@ -25,7 +25,7 @@ import json, os, re, shutil, subprocess, sys, time, glob, threading
 import encodings.idna, hashlib, http.server, shutil, socket, socketserver, traceback
 import urllib.error, urllib.parse, urllib.request, webbrowser
 
-VERSION = "1.3.0"  # bump, then publish a release tagged v<VERSION>
+VERSION = "1.4.0"  # bump, then publish a release tagged v<VERSION>
 REPO = "Rajibsigdel12345/work-tracker"
 
 FROZEN = getattr(sys, "frozen", False)  # built into an exe by PyInstaller
@@ -371,7 +371,7 @@ def branches_to_scan(repo, base):
     return names[:MAX_BRANCHES], None
 
 
-def _log_unmerged(repo, base, br):
+def _log_unmerged(repo, base, br, rec):
     """Commits on br that are not in base. Cherry-picked / rebased copies already
     in base are dropped (patch-id match); falls back to a plain range if that
     comparison fails or is too slow. Returns (rc, output)."""
@@ -386,10 +386,11 @@ def _log_unmerged(repo, base, br):
             return rc, out
     except subprocess.TimeoutExpired:
         pass
+    rec["partial"] = True  # cherry-picks would show as pending: don't cache that
     return git(repo, "log", *fmt, f"{base}..{br}", timeout=120)[:2]
 
 
-def _landed(repo, base, commits):
+def _landed(repo, base, commits, rec):
     """Mark each pending commit with the environment branches it has already reached
     (merged, or cherry-picked there). commits is {full sha: item}; returns the
     environment branches this repo has."""
@@ -408,6 +409,7 @@ def _landed(repo, base, commits):
                              "--date=format:%Y-%m-%d %H:%M",
                              f"{base}..{ref}" if base else ref, timeout=60)
             if rc != 0:
+                rec["partial"] = True
                 continue
             rows = [line.split("\x1f", 3) for line in out.splitlines()]
             there, todo = {r[0] for r in rows}, {}
@@ -419,19 +421,41 @@ def _landed(repo, base, commits):
                 else:  # not merged; a cherry-picked copy may still be there
                     todo.setdefault(it["branches"][0], []).append(sha)
             for br, shas in todo.items():
-                rc, out = _log_unmerged(repo, ref, br)
-                if rc == 0:
+                rc, out = _log_unmerged(repo, ref, br, rec)
+                if rc != 0:
+                    rec["partial"] = True
+                else:
                     missing = {line.split("\x1f")[0] for line in out.splitlines()}
                     for sha in shas:
                         if sha not in missing:
                             commits[sha]["on"].append(env)
         except subprocess.TimeoutExpired:
+            rec["partial"] = True
             continue
         envs.append(env)
     return envs
 
 
-def scan_repo(info, fetch=False):
+def _scan_key(repo, rec):
+    """Fingerprint of everything a repo's commit lists are built from. Unchanged
+    key = the previous lists still hold. None = can't tell, so scan."""
+    rc, refs, _ = git(repo, "for-each-ref", "--format=%(refname) %(objectname)",
+                      "refs/heads", "refs/remotes", timeout=30)
+    if rc != 0:
+        return None
+    cfg = load_config()
+    head = git(repo, "rev-parse", "HEAD", timeout=15)[1]
+    return hashlib.sha1("\n".join(
+        [VERSION, rec["branch"], head, rec["me_email"], str(use_remote(repo)), *BASE_BRANCHES]
+        + [str(cfg.get(k)) for k in ("base_branch", "env_branches", "ignore_branches")]
+        + [refs]).encode("utf-8", "replace")).hexdigest()
+
+
+_REUSED = ("has_production", "base", "items", "envs", "truncated", "merged_branches",
+           "merged_recent", "scan_key")
+
+
+def scan_repo(info, fetch=False, prev=None):
     repo, name = info["path"], info["repo"]
     rec = {"name": name, "path": repo, "branch": "", "dirty": False,
            "dirty_count": 0, "stash": 0, "has_production": False, "base": "",
@@ -462,6 +486,11 @@ def scan_repo(info, fetch=False):
         rc_s, stl, _ = git(repo, "stash", "list", timeout=15)
         rec["stash"] = len(stl.splitlines()) if stl else 0
         rec["stash_unknown"] = rc_s != 0
+        key = _scan_key(repo, rec)
+        # most repos don't change between scans: reuse the lists, skip the git logs
+        if key and prev and prev.get("scan_key") == key and all(k in prev for k in _REUSED):
+            rec.update({k: prev[k] for k in _REUSED})
+            return rec
         base = base_ref(repo)  # None = genuinely no base branch (normal for new repos)
         rec["has_production"] = bool(base)  # key kept: the dashboard reads it
         rec["base"] = re.sub(r"^origin/", "", base) if base else ""
@@ -471,7 +500,7 @@ def scan_repo(info, fetch=False):
             rec["refs_error"] = refs_err
         for br in branch_list:
             try:
-                rc, out = _log_unmerged(repo, base, br)
+                rc, out = _log_unmerged(repo, base, br, rec)
             except subprocess.TimeoutExpired:
                 rc, out = 1, ""
             if rc != 0:
@@ -491,7 +520,7 @@ def scan_repo(info, fetch=False):
             per[it["email"]] = per.get(it["email"], 0) + 1
             if per[it["email"]] <= MAX_ITEMS_PER_REPO:  # cap per author, not per repo
                 items.append(it)
-        rec["envs"] = _landed(repo, base, commits)
+        rec["envs"] = _landed(repo, base, commits, rec)
         rec["truncated"] = len(items) < len(commits)
         rec["items"] = items
         # already-merged work (for the status filter)
@@ -509,9 +538,12 @@ def scan_repo(info, fetch=False):
             rc2, out2, _ = git(repo, "log", base, "--no-merges", "--format=%h\x1f%ad\x1f%s\x1f%an\x1f%ae",
                                "--date=format:%Y-%m-%d %H:%M", "-300", timeout=60)
             if rec["me_email"]:  # my own history must not be crowded out by everyone else's
-                out2 += "\n" + git(repo, "log", base, "--no-merges", f"--author={rec['me_email']}",
+                rc3, out3, _ = git(repo, "log", base, "--no-merges", f"--author={rec['me_email']}",
                                    "--format=%h\x1f%ad\x1f%s\x1f%an\x1f%ae",
-                                   "--date=format:%Y-%m-%d %H:%M", "-100", timeout=60)[1]
+                                   "--date=format:%Y-%m-%d %H:%M", "-100", timeout=60)
+                out2 += "\n" + out3
+                if rc3 != 0:
+                    rec["partial"] = True
             have = set()
             for line in out2.splitlines():
                 p = line.split("\x1f")
@@ -519,6 +551,10 @@ def scan_repo(info, fetch=False):
                     have.add(p[0])
                     rec["merged_recent"].append({"sha": p[0], "date": p[1], "subject": p[2],
                                                  "author": p[3], "email": p[4].lower()})
+            if rc_m != 0 or rc2 != 0:
+                rec["partial"] = True
+        if key and not (rec.get("partial") or rec["refs_error"] or rec["failed_branches"]):
+            rec["scan_key"] = key
     except Exception as e:  # noqa: BLE001
         rec["error"] = str(e)[:200]
         # keep the previous record on partial failure, but never hide WHERE it
@@ -636,7 +672,7 @@ def full_scan(fetch_paths=None):
     def _scan(item):
         name, info = item
         need = fp is None or any(norm(c) in fp for c in checkouts[name])
-        return scan_repo(info, fetch=need)
+        return scan_repo(info, fetch=need, prev=old_recs.get(name))
 
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(max_workers=6) as pool:  # git is I/O-bound: scan repos side by side
