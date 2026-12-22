@@ -1,0 +1,146 @@
+<meta charset="utf-8">
+<meta name="claude:viewport-fit-sides" content="cover">
+<title>Work Tracker</title>
+<meta name="wt-token" content="__WT_TOKEN__">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=IBM+Plex+Mono:wght@400;500&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="app.css">
+
+<div class="app">
+<nav class="side" aria-label="Pages">
+  <div class="brand">Work<span>Tracker</span></div>
+  <button class="nav" data-page="overview" aria-pressed="true">Overview</button>
+  <button class="nav" data-page="branches" aria-pressed="false">Branches</button>
+  <button class="nav" data-page="services" aria-pressed="false">Services</button>
+  <button class="nav" data-page="activity" aria-pressed="false">Activity</button>
+  <button class="nav" data-page="history" aria-pressed="false">History</button>
+  <button class="nav" data-page="insights" aria-pressed="false">Insights</button>
+  <button class="nav" data-page="repo" aria-pressed="false">Repository</button>
+  <button class="nav" data-page="settings" aria-pressed="false">Settings</button>
+  <div class="sidefoot"><span id="liveDot" class="livedot off"></span><span id="liveTxt"></span></div>
+</nav>
+<main class="main">
+<div class="wrap">
+<div class="hdr">
+  <div><h1 id="pageTitle">Engineering overview</h1>
+  <div class="sub" id="meta">Loading work_status.json…</div></div>
+  <span id="progChip" class="chip prod" role="button" tabindex="0" title="Show what the background services are doing" style="font-size:.74rem;padding:5px 12px;cursor:pointer;margin-top:6px;white-space:nowrap">⚙ Background tasks</span>
+</div>
+<div id="pgOverview">
+  <div class="tiles" id="tiles"></div>
+  <div class="attn" id="attn" hidden></div>
+  <div id="ovIntegration"></div>
+  <div id="ovActivity"></div>
+  <div id="ovHealth"></div>
+</div>
+<div class="barwrap" id="barwrap" hidden>
+<div class="bar">
+  <select id="mergeSel" aria-label="Merge status">
+    <option value="pending" selected>Pending</option>
+    <option value="merged">Merged</option>
+    <option value="all">All (pending + merged)</option>
+  </select>
+  <select id="authorSel" aria-label="Filter by author"><option value="">All authors</option></select>
+  <select id="brSel" aria-label="Filter by branch"><option value="">All branches</option></select>
+  <input id="q" type="search" placeholder="Filter services or work items…" aria-label="Filter services or work items">
+</div>
+<div class="bar">
+  <button id="unmergedOnly" aria-pressed="true">Has unmerged work</button>
+  <button id="dirtyOnly" aria-pressed="false">Uncommitted only</button>
+  <button id="expandAll" aria-pressed="false">Expand all</button>
+  <span class="spacer"></span>
+  <button id="copyBtn" title="Copy a work.md-style text summary of what the filters show">📋 Copy summary</button>
+  <button id="clearBtn" class="miniBtn" title="Reset all filters">✕ Clear</button>
+</div>
+</div>
+<div id="pgBranch" hidden>
+<div class="sechead" id="brhead">Branches pending</div>
+<div id="branches"></div>
+</div>
+<div id="pgService" hidden>
+<div class="sechead">By service</div>
+<div id="list"></div>
+</div>
+<div id="pgActivity" hidden>
+<div class="sechead">By day</div>
+<div id="actList"></div>
+</div>
+<div id="pgHistory" hidden>
+<div class="sechead">Full scans</div>
+<div id="histList"></div>
+</div>
+<div id="pgInsights" hidden>
+<div class="sechead">Analysis</div>
+<div id="insList"></div>
+</div>
+<div id="pgRepo" hidden>
+<div class="sechead" style="display:flex;gap:10px;align-items:center">Repository
+  <select id="repoSel" aria-label="Choose a repository" style="background:var(--card);border:1px solid var(--line);border-radius:8px;color:var(--fg);font:inherit;font-size:.85rem;padding:6px 10px"></select>
+</div>
+<div id="repoDetail"></div>
+</div>
+<div class="empty" id="empty" hidden>No services match this filter.</div>
+<div id="pgSettings" hidden>
+<div id="settingsPanel" class="card" style="padding:14px;margin-bottom:14px">
+  <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:end">
+    <label style="display:flex;flex-direction:column;gap:4px;font-size:.8rem;color:var(--muted)">AI summaries (optional agent)
+      <select id="cfgAgent" style="background:var(--card);border:1px solid var(--line);border-radius:8px;color:var(--fg);font:inherit;font-size:.85rem;padding:8px 10px"></select>
+    </label>
+    <label style="display:flex;flex-direction:column;gap:4px;font-size:.8rem;color:var(--muted);flex:1;min-width:260px">Remote to track (blank = any remote; pick a suggestion or type, comma-separated)
+      <input id="cfgRemote" list="remoteOpts" placeholder="any remote" style="background:var(--card);border:1px solid var(--line);border-radius:8px;color:var(--fg);font:inherit;font-size:.85rem;padding:8px 10px">
+    </label>
+    <label style="display:flex;flex-direction:column;gap:4px;font-size:.8rem;color:var(--muted)">Analyse
+      <select id="cfgSource" title="Remote: fetch origin and look at what is pushed. Local: also include local-only branches." style="background:var(--card);border:1px solid var(--line);border-radius:8px;color:var(--fg);font:inherit;font-size:.85rem;padding:8px 10px"><option value="remote">Remote (origin, fetched)</option><option value="local">Local + remote (also unpushed work)</option></select>
+    </label>
+    <label style="display:flex;flex-direction:column;gap:4px;font-size:.8rem;color:var(--muted)">Base branch
+      <input id="cfgBase" placeholder="auto" size="12" style="background:var(--card);border:1px solid var(--line);border-radius:8px;color:var(--fg);font:inherit;font-size:.85rem;padding:8px 10px" title="auto = production, else main, else master">
+    </label>
+    <button id="cfgSave">Save settings</button>
+    <button id="cfgTest" title="Save, then send the chosen AI a one-word request">Save &amp; test AI</button>
+    <button id="analyzeAll">▶ Analyze now</button>
+    <button id="cfgHooks" title="Adds post-commit, post-merge and pre-push git hooks to the tracked repos so a commit, merge or push refreshes the tracker">Install git hooks</button>
+  </div>
+  <div id="apiBox" hidden style="display:flex;gap:10px;flex-wrap:wrap;align-items:end;margin-top:10px">
+    <label style="display:flex;flex-direction:column;gap:4px;font-size:.8rem;color:var(--muted);flex:1;min-width:200px">API base URL (OpenAI-compatible)
+      <input id="cfgApiUrl" type="url" placeholder="https://api.openai.com/v1" autocomplete="off" style="background:var(--card);border:1px solid var(--line);border-radius:8px;color:var(--fg);font:inherit;font-size:.85rem;padding:8px 10px">
+    </label>
+    <label style="display:flex;flex-direction:column;gap:4px;font-size:.8rem;color:var(--muted);flex:1;min-width:200px">Model
+      <input id="cfgApiModel" type="text" placeholder="model name" autocomplete="off" style="background:var(--card);border:1px solid var(--line);border-radius:8px;color:var(--fg);font:inherit;font-size:.85rem;padding:8px 10px">
+    </label>
+    <label style="display:flex;flex-direction:column;gap:4px;font-size:.8rem;color:var(--muted);flex:1;min-width:200px">API key
+      <input id="cfgApiKey" type="password" placeholder="not needed for local models" autocomplete="off" style="background:var(--card);border:1px solid var(--line);border-radius:8px;color:var(--fg);font:inherit;font-size:.85rem;padding:8px 10px">
+    </label>
+  </div>
+  <div id="agentsFound" style="font-size:.76rem;color:var(--muted);margin-top:6px"></div>
+  <datalist id="remoteOpts"></datalist>
+  <div style="margin-top:12px;padding-top:10px;border-top:1px dashed var(--line)">
+    <div style="font-size:.8rem;color:var(--muted)">Root folder: <b id="cfgRootShown" style="color:var(--fg);word-break:break-all">(not set)</b> — the git repos directly inside it (top level only) are tracked.</div>
+    <details id="cfgBrowse" style="margin-top:8px">
+      <summary style="cursor:pointer;font-size:.8rem;color:var(--muted)">Choose root folder…</summary>
+      <div style="display:flex;gap:6px;margin-top:8px">
+        <button id="brUp" class="miniBtn">⬆ Up</button>
+        <input id="brPath" placeholder="type a path and press Enter" style="flex:1;background:var(--card);border:1px solid var(--line);border-radius:8px;color:var(--fg);font:inherit;font-size:.85rem;padding:8px 10px">
+      </div>
+      <div id="brInfo" style="font-size:.78rem;color:var(--muted);margin-top:6px"></div>
+      <div id="brList" style="display:flex;flex-direction:column;gap:2px;margin-top:6px;max-height:260px;overflow:auto;font-size:.82rem"></div>
+      <button id="brUse" class="miniBtn" style="margin-top:8px">Use this folder as root</button>
+    </details>
+  </div>
+  <div style="margin-top:12px;padding-top:10px;border-top:1px dashed var(--line)">
+    <div style="font-size:.8rem;color:var(--muted)">Workspace: <b id="wsCur" style="color:var(--fg)">Default</b> — each workspace keeps its own folders, filters and results, so projects never mix.</div>
+    <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap">
+      <input id="wsName" placeholder="new workspace name" size="24" style="background:var(--card);border:1px solid var(--line);border-radius:8px;color:var(--fg);font:inherit;font-size:.85rem;padding:8px 10px">
+      <button id="wsNew">＋ Create &amp; open</button>
+    </div>
+    <div id="wsList" style="display:flex;flex-direction:column;gap:4px;margin-top:8px;font-size:.82rem"></div>
+  </div>
+  <div id="cfgMsg" style="font-size:.8rem;color:var(--muted);margin-top:8px"></div>
+</div>
+</div>
+</div>
+</main>
+</div>
+
+<dialog id="actDlg"><div style="display:flex;justify-content:space-between;align-items:center"><b>Background tasks</b><button id="actClose" class="miniBtn">✕ Close</button></div><div id="actBody">Loading…</div></dialog>
+<script src="work_status.js"></script>
+<script src="app.js"></script>

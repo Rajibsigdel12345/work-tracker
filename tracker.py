@@ -1,0 +1,1946 @@
+#!/usr/bin/env python3
+"""Work Tracker — what is committed but not yet merged to your base branch.
+
+Scans the git repos in the folders you choose, finds commits that are NOT in
+each repo's base branch (production / main / master, or your setting), and
+shows them per author / branch / repo in a small desktop window.
+
+Run with no arguments (or double-click) to open the app.
+
+Commands:
+  app                   open the dashboard window (default)
+  scan [--fetch]        full scan -> work_status.json
+  hook                  called by git post-commit/post-merge: queue repo, ensure worker
+  worker                background: debounce, fetch+scan queued repos, exit when idle
+  enrich                one-line plain summaries of new commits from the chosen AI
+  analyze [branch]      summaries per branch
+  install-hooks         install post-commit/post-merge hooks into every repo
+  config remote <str>   set the remote-URL substring that decides which repos are tracked
+  config root <path>    set the directory to scan for checkouts
+  serve [port]          serve dashboard locally
+"""
+import json, os, re, shutil, subprocess, sys, time, glob, threading
+
+FROZEN = getattr(sys, "frozen", False)  # built into an exe by PyInstaller
+# HERE = writable data folder (config, scan results, locks). Script run: beside the
+# script. Exe: beside the exe if a config.json already lives there (portable mode),
+# else %LOCALAPPDATA%\WorkTracker so it also works from read-only/shared folders.
+# RES = read-only bundled UI files (inside the exe bundle when frozen).
+_BASE = os.path.dirname(sys.executable if FROZEN else os.path.abspath(__file__))
+
+
+def _take_data_arg():
+    """'--data <dir>' picks a workspace's data folder; removed from argv."""
+    a = sys.argv
+    for i, v in enumerate(a):
+        if v == "--data" and i + 1 < len(a):
+            d = a[i + 1]
+            del a[i:i + 2]
+            return os.path.abspath(d)
+    return ""
+
+
+_DATA_ARG = _take_data_arg()
+_LAST_WS = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "WorkTracker", "last_workspace.txt")
+if (not _DATA_ARG and FROZEN and sys.argv[1:2] in ([], ["app"])
+        and not os.path.exists(os.path.join(_BASE, "config.json"))):  # plain launch: reopen the last workspace
+    try:
+        with open(_LAST_WS, encoding="utf-8") as _f:
+            _n = _f.read().strip()
+        if _n and os.path.isdir(os.path.join(os.path.dirname(_LAST_WS), "workspaces", _n)):
+            _DATA_ARG = os.path.join(os.path.dirname(_LAST_WS), "workspaces", _n)
+    except OSError:
+        pass
+if _DATA_ARG:
+    HERE = _DATA_ARG
+    os.makedirs(HERE, exist_ok=True)
+elif FROZEN and not os.path.exists(os.path.join(_BASE, "config.json")):
+    HERE = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "WorkTracker")
+    os.makedirs(HERE, exist_ok=True)
+else:
+    HERE = _BASE
+RES = getattr(sys, "_MEIPASS", _BASE)  # UI files sit beside the code, not in the data folder
+
+
+def self_cmd(*args, data=None):
+    """argv that re-runs this program as a child (hook, worker, server).
+    A workspace (--data) is passed on to every child; data= opens another one."""
+    d = data or (HERE if _DATA_ARG else None)
+    extra = ["--data", d] if d else []
+    if FROZEN:
+        return [sys.executable, *extra, *args]
+    py = sys.executable
+    if os.name == "nt":
+        py = py.replace("python.exe", "pythonw.exe")  # no console window
+    return [py, os.path.abspath(__file__), *extra, *args]
+
+
+# Workspaces: separate data folders (own folders, filters, results, window profile).
+_WS_ROOT = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "WorkTracker", "workspaces")
+
+
+def _ws_name(n):
+    return re.sub(r"[^\w .-]", "_", str(n)).strip(" .")[:40]
+
+
+def list_workspaces():
+    try:
+        return sorted(d for d in os.listdir(_WS_ROOT) if os.path.isdir(os.path.join(_WS_ROOT, d)))
+    except OSError:
+        return []
+
+
+def current_workspace():
+    if _DATA_ARG and os.path.normcase(os.path.dirname(HERE)) == os.path.normcase(os.path.abspath(_WS_ROOT)):
+        return os.path.basename(HERE)
+    return "" if not _DATA_ARG else os.path.basename(HERE)  # "" = the default workspace
+
+
+def _focus_window(title):
+    """Bring the visible top-level window with exactly this title to the front. True if found."""
+    if os.name != "nt":
+        return False
+    import ctypes
+    from ctypes import wintypes
+    u = ctypes.windll.user32
+    hit = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def each(h, _):
+        buf = ctypes.create_unicode_buffer(256)
+        u.GetWindowTextW(h, buf, 256)
+        if buf.value == title and u.IsWindowVisible(h):
+            hit.append(h)
+        return True
+
+    u.EnumWindows(each, 0)
+    if not hit:
+        return False
+    u.keybd_event(0x12, 0, 0, 0)  # a tap of Alt lets us take the foreground from another process
+    u.keybd_event(0x12, 0, 2, 0)
+    u.ShowWindow(hit[0], 9)  # SW_RESTORE (un-minimise)
+    u.SetForegroundWindow(hit[0])
+    return True
+
+
+def open_workspace(name):
+    """Create the workspace if new and open it in its own window. Returns
+    (ok, shortcut_made, error)."""
+    n = _ws_name(name)
+    if not n:
+        return False, False, "enter a name (letters, numbers, spaces)"
+    d = os.path.join(_WS_ROOT, n)
+    new = not os.path.isdir(d)
+    os.makedirs(d, exist_ok=True)
+    cfgp = os.path.join(d, "config.json")
+    if not os.path.exists(cfgp):
+        with open(cfgp, "w", encoding="utf-8") as f:
+            json.dump(DEFAULT_CONFIG, f, indent=1)
+    try:  # already open? a 2nd window on the same profile would hand off to the 1st and die
+        with open(os.path.join(d, "server.port")) as f:
+            if _up(int(f.read().strip())):
+                if _focus_window("Work Tracker — " + n):
+                    return True, False, "“%s” is already open — brought its window to the front." % n
+                return False, False, "“%s” is already open — switch to its window." % n
+    except (OSError, ValueError):
+        pass
+    env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1")  # child unpacks its own copy
+    subprocess.Popen(self_cmd("app", data=d), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, close_fds=True, **_detached())
+    made = False
+    if new and FROZEN and os.name == "nt":
+        q = lambda s: s.replace("'", "''")
+        ps = ("$s=(New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path "
+              "([Environment]::GetFolderPath('Desktop')) 'Work Tracker - %s.lnk'));"
+              "$s.TargetPath='%s';$s.Arguments='--data \"%s\"';$s.WorkingDirectory='%s';$s.Save()"
+              % (q(n), q(sys.executable), q(d), q(os.path.dirname(sys.executable))))
+        try:
+            made = subprocess.run(["powershell", "-NoProfile", "-Command", ps], creationflags=NT_NOWIN,
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                  timeout=30).returncode == 0
+        except Exception:
+            made = False
+    return True, made, ""
+
+
+def list_dir(path):
+    """Subfolders of path for the in-app folder browser ('' = drives)."""
+    if not path:
+        import string
+        roots = [c + ":\\" for c in string.ascii_uppercase if os.path.exists(c + ":\\")] if os.name == "nt" else ["/"]
+        return {"path": "", "parent": None, "repo": False,
+                "dirs": [{"name": r, "path": r, "repo": False} for r in roots]}
+    path = os.path.abspath(path)
+    parent = os.path.dirname(path)
+    out = {"path": path, "parent": parent if parent != path else "", "repo": _is_repo(path), "dirs": []}
+    try:
+        names = sorted(os.listdir(path), key=str.lower)
+    except OSError as e:
+        out["error"] = str(e)
+        return out
+    for n in names:
+        p = os.path.join(path, n)
+        if n[:1] in ".$" or not os.path.isdir(p):
+            continue
+        out["dirs"].append({"name": n, "path": p, "repo": _is_repo(p)})
+        if len(out["dirs"]) >= 500:
+            break
+    return out
+
+STATUS = os.path.join(HERE, "work_status.json")
+QUEUE = os.path.join(HERE, "queue.jsonl")
+LOCK = os.path.join(HERE, "worker.lock")
+CONFIG = os.path.join(HERE, "config.json")
+HISTORY = os.path.join(HERE, "scan_history.json")
+# remote_filter: "" = every repo found; else comma-separated substrings of the
+# origin URL. base_branch: "auto" = production, else main, else master.
+# agent: "none" = no AI summaries (commit subjects are shown instead).
+DEFAULT_CONFIG = {"remote_filter": "", "root": "", "base_branch": "auto",
+                  "agent": "none", "source": "remote",
+                  "env_branches": "development,uat", "ignore_branches": ""}  # shown as "has this reached ..."
+# analysis agents. "api" is any OpenAI-compatible HTTP endpoint; the rest are
+# command-line tools. argv templates take {dir}/{prompt}; stdin agents get the
+# (multi-line) prompt piped in, argv agents get it flattened to one line
+# (Windows .cmd shims truncate multi-line argv at the first newline).
+# Add your own under "custom_agents" in config.json, same shape.
+AGENTS = {
+    "api": {"api": True, "stdin": True},
+    "claude": {"argv": ["claude", "-p", "--safe-mode", "--tools", "", "--no-session-persistence"],
+               "stdin": True},
+    "codex": {"argv": ["codex", "exec", "--skip-git-repo-check", "--ephemeral",
+                       "-C", "{dir}", "-s", "read-only",
+                       "-c", "model_reasoning_effort=low", "-"], "stdin": True},
+    "gemini": {"argv": ["gemini"], "stdin": True},  # untested: piped stdin = headless
+    "qwen": {"argv": ["qwen", "-p", "{prompt}"], "stdin": False},
+}
+
+
+def all_agents(cfg):
+    return {**AGENTS, **(cfg.get("custom_agents") or {})}
+
+
+def load_config():
+    cfg = dict(DEFAULT_CONFIG)
+    if os.path.exists(CONFIG):
+        try:
+            with open(CONFIG, encoding="utf-8") as f:
+                cfg.update(json.load(f))
+        except Exception:
+            pass
+    return cfg
+BASE_BRANCHES = ["production", "development", "uat", "main", "master", "develop", "dev",
+                 "staging"]  # long-lived, not "feature" branches
+# the workspace can add its own (environment branches, release branches...)
+BASE_BRANCHES += [b.strip() for k in ("env_branches", "ignore_branches")
+                  for b in str(load_config().get(k) or "").split(",")
+                  if b.strip() and b.strip() not in BASE_BRANCHES]
+MAX_ITEMS_PER_REPO = 300  # per author
+MAX_LOG_PER_BRANCH = 150  # repos without a base branch: keep last N
+MAX_BRANCHES = 60         # newest unmerged branches scanned per repo
+WORKER_DEBOUNCE_S = 20
+WORKER_IDLE_EXIT_S = 90
+# never let a child process flash a console window (pythonw has no console,
+# so every child would otherwise get a fresh one on Windows)
+NT_NOWIN = 0x08000000 if os.name == "nt" else 0
+# per-process CSRF token for POSTs; injected into the served index.html
+API_TOKEN = os.urandom(16).hex()
+
+
+_GIT_ENV = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+
+
+def git(repo, *args, timeout=120):
+    # strip GIT_DIR/GIT_WORK_TREE/... — a worker spawned from a post-commit hook
+    # inherits them, and they make `git -C <other repo>` resolve to the HOOK's
+    # repo instead (this once wiped every repo but the committed one from data)
+    r = subprocess.run(["git", "-C", repo, *args], capture_output=True,
+                       text=True, encoding="utf-8", errors="replace", timeout=timeout,
+                       creationflags=NT_NOWIN, env=_GIT_ENV)
+    return r.returncode, (r.stdout or "").strip(), (r.stderr or "").strip()
+
+
+def _is_repo(p):
+    return os.path.isdir(os.path.join(p, ".git")) or os.path.isfile(os.path.join(p, ".git"))
+
+
+def _top_repos(root):
+    """Git repos directly inside root (top level only, no recursion) — or root itself if it is one."""
+    if not root or not os.path.isdir(root):
+        return []
+    if _is_repo(root):
+        return [os.path.normpath(root)]
+    try:
+        names = sorted(os.listdir(root), key=str.lower)
+    except OSError:
+        return []
+    return [os.path.normpath(os.path.join(root, n)) for n in names
+            if n[:1] != "." and _is_repo(os.path.join(root, n))]
+
+
+def remote_prefix(url):
+    """'https://github.com/Owner/repo.git' or 'git@github.com:Owner/repo' -> 'github.com/Owner/'."""
+    m = re.match(r"^(?:[\w+.-]+://)?(?:[^@/]+@)?([^/:]+)[/:]([^/]+)/", (url or "").strip())
+    return "%s/%s/" % (m.group(1), m.group(2)) if m else ""
+
+
+def remotes_in(root):
+    """Distinct remote prefixes found among the top-level repos of root, most common first."""
+    from collections import Counter
+    c = Counter()
+    for d in _top_repos(root):
+        rc, url, _ = git(d, "remote", "get-url", "origin", timeout=15)
+        if rc == 0 and remote_prefix(url):
+            c[remote_prefix(url)] += 1
+    return [k for k, _ in c.most_common()]
+
+
+def discover_repos():
+    """The tracked repos: the git repos directly inside the workspace's root folder
+    (top level only). remote_filter, if set, keeps only repos whose origin URL
+    contains one of its comma-separated parts; blank = any remote."""
+    cfg = load_config()
+    filters = [f.strip() for f in str(cfg.get("remote_filter") or "").split(",") if f.strip()]
+    out = []
+    for d in _top_repos(cfg.get("root") or ""):
+        if git(d, "rev-parse", "--git-dir", timeout=15)[0] != 0:
+            continue  # a leftover worktree whose repo is gone
+        rc, url, _ = git(d, "remote", "get-url", "origin", timeout=15)
+        if filters and not (rc == 0 and any(f in url for f in filters)):
+            continue
+        m = re.search(r"[/:]([^/:]+?)(?:\.git)?/?$", url) if rc == 0 else None
+        out.append({"path": d, "repo": (m.group(1) if m else os.path.basename(d))})
+    return out
+
+
+def use_remote(repo):
+    """Remote mode (default): analyse what is on origin after a fetch, ignoring
+    local-only branches and stale local copies. Repos with no origin fall back to local."""
+    if str(load_config().get("source") or "remote") == "local":
+        return False
+    return git(repo, "remote", "get-url", "origin", timeout=15)[0] == 0
+
+
+def base_ref(repo):
+    """The branch work is measured against: config base_branch, else
+    production / main / master (origin/ first), else the remote's default."""
+    want = str(load_config().get("base_branch") or "auto").strip()
+    names = [want] if want and want != "auto" else ["production", "main", "master"]
+    for b in names:
+        for ref in ((f"origin/{b}",) if use_remote(repo) else (f"origin/{b}", b)):
+            if git(repo, "rev-parse", "--verify", "--quiet", ref + "^{commit}", timeout=15)[0] == 0:
+                return ref
+    rc, out, _ = git(repo, "symbolic-ref", "--short", "refs/remotes/origin/HEAD", timeout=15)
+    return out if rc == 0 and out else None
+
+
+def _short_ref(r):
+    """refs/remotes/origin/x -> origin/x, refs/heads/x -> x (one spelling for git log and dedupe)."""
+    n = r.split("refs/", 1)[1]
+    for pre, cut in (("remotes/origin/", len("remotes/")), ("heads/", 6), ("remotes/", 8)):
+        if n.startswith(pre):
+            return n[cut:]
+    return n
+
+
+def branches_to_scan(repo, base):
+    """Every branch that still has commits outside the base, newest first.
+    Returns (branches, refs_error): a failed enumeration must not look like
+    "this repo has no branches"."""
+    args = ["for-each-ref", "--sort=-committerdate", "--format=%(refname)",
+            "refs/remotes/origin"] + ([] if use_remote(repo) else ["refs/heads"])
+    if base:
+        args.insert(1, f"--no-merged={base}")
+    rc, refs, err = git(repo, *args, timeout=30)
+    if rc != 0:
+        return [], (err or f"rc={rc}")[:200]
+    names = []
+    for r in refs.splitlines():
+        n = _short_ref(r)
+        if n not in names and n != "origin/HEAD":
+            names.append(n)
+    if not base:  # nothing to compare against: just the checked-out branch
+        rc, cur, _ = git(repo, "branch", "--show-current", timeout=15)
+        names = [cur] if rc == 0 and cur else []
+    return names[:MAX_BRANCHES], None
+
+
+def _log_unmerged(repo, base, br):
+    """Commits on br that are not in base. Cherry-picked / rebased copies already
+    in base are dropped (patch-id match); falls back to a plain range if that
+    comparison fails or is too slow. Returns (rc, output)."""
+    fmt = ["--no-merges", "--format=%H\x1f%ad\x1f%an\x1f%ae\x1f%s",
+           "--date=format:%Y-%m-%d %H:%M"]
+    if not base:  # nothing to compare against: the last N commits
+        return git(repo, "log", *fmt, f"-{MAX_LOG_PER_BRANCH}", br, timeout=120)[:2]
+    try:
+        rc, out, _ = git(repo, "log", *fmt, "--cherry-pick", "--right-only",
+                         f"{base}...{br}", timeout=90)
+        if rc == 0:
+            return rc, out
+    except subprocess.TimeoutExpired:
+        pass
+    return git(repo, "log", *fmt, f"{base}..{br}", timeout=120)[:2]
+
+
+def _landed(repo, base, commits):
+    """Mark each pending commit with the environment branches it has already reached
+    (merged, or cherry-picked there). commits is {full sha: item}; returns the
+    environment branches this repo has."""
+    envs = []
+    for env in str(load_config().get("env_branches") or "").split(","):
+        env = env.strip()
+        if not env:
+            continue
+        refs = (f"origin/{env}",) if use_remote(repo) else (f"origin/{env}", env)
+        ref = next((r for r in refs if git(repo, "rev-parse", "--verify", "--quiet",
+                                           r + "^{commit}", timeout=15)[0] == 0), None)
+        if not ref or ref == base:
+            continue
+        try:
+            rc, out, _ = git(repo, "log", "--no-merges", "--format=%H\x1f%ae\x1f%ad\x1f%s",
+                             "--date=format:%Y-%m-%d %H:%M",
+                             f"{base}..{ref}" if base else ref, timeout=60)
+            if rc != 0:
+                continue
+            rows = [line.split("\x1f", 3) for line in out.splitlines()]
+            there, todo = {r[0] for r in rows}, {}
+            # a cherry-pick edited to resolve conflicts keeps author, date and subject
+            copies = {(r[1].lower(), r[2], r[3]) for r in rows if len(r) == 4}
+            for sha, it in commits.items():
+                if sha in there or (it["email"], it["date"], it["subject"]) in copies:
+                    it["on"].append(env)
+                else:  # not merged; a cherry-picked copy may still be there
+                    todo.setdefault(it["branches"][0], []).append(sha)
+            for br, shas in todo.items():
+                rc, out = _log_unmerged(repo, ref, br)
+                if rc == 0:
+                    missing = {line.split("\x1f")[0] for line in out.splitlines()}
+                    for sha in shas:
+                        if sha not in missing:
+                            commits[sha]["on"].append(env)
+        except subprocess.TimeoutExpired:
+            continue
+        envs.append(env)
+    return envs
+
+
+def scan_repo(info, fetch=False):
+    repo, name = info["path"], info["repo"]
+    rec = {"name": name, "path": repo, "branch": "", "dirty": False,
+           "dirty_count": 0, "stash": 0, "has_production": False, "base": "",
+           "me_email": "", "items": [], "error": None, "fetch_error": None,
+           "refs_error": None, "failed_branches": []}
+    try:
+        has_origin = git(repo, "remote", "get-url", "origin", timeout=15)[0] == 0
+        if fetch and has_origin:
+            rc_f, _, err_f = git(repo, "fetch", "--quiet", *(["--prune"] if use_remote(repo) else []), "origin", timeout=180)
+            if rc_f != 0:  # stale refs would masquerade as a fresh scan
+                rec["fetch_error"] = (err_f or f"rc={rc_f}")[:200]
+        _, cur, _ = git(repo, "branch", "--show-current", timeout=15)
+        rec["branch"] = cur
+        rc_e, em, _ = git(repo, "config", "user.email", timeout=15)
+        rec["me_email"] = em.strip().lower() if rc_e == 0 else ""
+        rc_d, st, _ = git(repo, "status", "--porcelain", timeout=60)
+        if rc_d != 0:
+            # git failed: UNKNOWN, not clean — a broken status must never
+            # publish "0 uncommitted" as if the checkout were verified tidy
+            rec["dirty_count"] = 1
+            rec["dirty"] = True
+            rec["dirty_unknown"] = True
+        else:
+            rec["dirty_count"] = len([l for l in st.splitlines() if l.strip()])
+            rec["dirty"] = rec["dirty_count"] > 0
+            if rec["dirty_count"] == 0 and st.strip():
+                rec["dirty_unknown"] = True  # output present but uncounted
+        rc_s, stl, _ = git(repo, "stash", "list", timeout=15)
+        rec["stash"] = len(stl.splitlines()) if stl else 0
+        rec["stash_unknown"] = rc_s != 0
+        base = base_ref(repo)  # None = genuinely no base branch (normal for new repos)
+        rec["has_production"] = bool(base)  # key kept: the dashboard reads it
+        rec["base"] = re.sub(r"^origin/", "", base) if base else ""
+        commits = {}  # sha -> item
+        branch_list, refs_err = branches_to_scan(repo, base)
+        if refs_err:
+            rec["refs_error"] = refs_err
+        for br in branch_list:
+            try:
+                rc, out = _log_unmerged(repo, base, br)
+            except subprocess.TimeoutExpired:
+                rc, out = 1, ""
+            if rc != 0:
+                rec["failed_branches"].append(br)
+                continue
+            for line in out.splitlines():
+                p = line.split("\x1f")
+                if len(p) < 5:
+                    continue
+                it = commits.setdefault(p[0], {"sha": p[0][:10], "date": p[1],
+                                               "author": p[2], "email": p[3].lower(),
+                                               "subject": p[4], "branches": [], "on": []})
+                if br not in it["branches"]:
+                    it["branches"].append(br)
+        items, per = [], {}
+        for it in sorted(commits.values(), key=lambda x: x["date"], reverse=True):
+            per[it["email"]] = per.get(it["email"], 0) + 1
+            if per[it["email"]] <= MAX_ITEMS_PER_REPO:  # cap per author, not per repo
+                items.append(it)
+        rec["envs"] = _landed(repo, base, commits)
+        rec["truncated"] = len(items) < len(commits)
+        rec["items"] = items
+        # already-merged work (for the status filter)
+        rec["merged_branches"], rec["merged_recent"] = [], []
+        if base:
+            rc_m, mb, _ = git(repo, "for-each-ref", f"--merged={base}", "--count=60",
+                              "--sort=-committerdate", "--format=%(refname)",
+                              "refs/remotes/origin", *([] if use_remote(repo) else ["refs/heads"]), timeout=30)
+            if rc_m == 0:
+                for line in mb.splitlines():
+                    n = re.sub(r"^origin/", "", _short_ref(line))
+                    if (n and n not in BASE_BRANCHES and n != "HEAD"
+                            and n != rec["base"] and n not in rec["merged_branches"]):
+                        rec["merged_branches"].append(n)
+            rc2, out2, _ = git(repo, "log", base, "--no-merges", "--format=%h\x1f%ad\x1f%s\x1f%an\x1f%ae",
+                               "--date=format:%Y-%m-%d %H:%M", "-300", timeout=60)
+            if rec["me_email"]:  # my own history must not be crowded out by everyone else's
+                out2 += "\n" + git(repo, "log", base, "--no-merges", f"--author={rec['me_email']}",
+                                   "--format=%h\x1f%ad\x1f%s\x1f%an\x1f%ae",
+                                   "--date=format:%Y-%m-%d %H:%M", "-100", timeout=60)[1]
+            have = set()
+            for line in out2.splitlines():
+                p = line.split("\x1f")
+                if len(p) >= 5 and p[0] not in have:
+                    have.add(p[0])
+                    rec["merged_recent"].append({"sha": p[0], "date": p[1], "subject": p[2],
+                                                 "author": p[3], "email": p[4].lower()})
+    except Exception as e:  # noqa: BLE001
+        rec["error"] = str(e)[:200]
+        # keep the previous record on partial failure, but never hide WHERE it
+        # broke: the traceback was once lost to an appended worker.log
+        try:
+            import traceback
+            with open(os.path.join(HERE, "worker.log"), "a") as f:
+                traceback.print_exc(file=f)
+        except OSError:
+            pass
+    return rec
+
+
+def _atomic_write(path, content):
+    """Write path atomically: unique tmp file + os.replace (concurrent writers
+    can't share a fixed .tmp name without clobbering each other's contents).
+    Windows antivirus/indexers can transiently block the replace — retry
+    briefly, then clean up the tmp so it is never left behind."""
+    tmp = f"{path}.{os.getpid()}.{time.time_ns()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(content)
+    for attempt in range(3):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if attempt == 2:
+                raise
+            time.sleep(0.1 * (attempt + 1))
+    # unreachable, but keep the tmp cleanup honest
+    try:
+        os.remove(tmp)
+    except OSError:
+        pass
+
+
+def log_scan(entry):
+    """Append one scan record to scan_history.json (capped at 300); powers the History page.
+    Read-modify-write under a cross-process lock: concurrent scans (worker +
+    manual CLI) used to clobber each other's entries."""
+    try:
+        with _FileLock(os.path.join(HERE, "history.lock")) as hl:
+            try:
+                with open(HISTORY, encoding="utf-8") as f:
+                    hist = json.load(f)
+                if not isinstance(hist, list):
+                    hist = []
+            except Exception:
+                hist = []
+            hist.append(entry)
+            _atomic_write(HISTORY, json.dumps(hist[-300:], indent=1))
+    except (OSError, TimeoutError):
+        pass
+
+
+def _tag_authors(results):
+    """One display name per author email (people commit under several spellings),
+    flag my commits (git's configured user.email), and name 'me'. Returns me's name."""
+    from collections import Counter
+    rc, gem, _ = git(HERE, "config", "--global", "user.email", timeout=15)
+    mine = {e for e in [gem.strip().lower() if rc == 0 else ""]
+            + [r.get("me_email", "") for r in results] if e}
+    every = [it for r in results for it in r["items"] + r.get("merged_recent", [])
+             if it.get("email")]
+    names = {}
+    for it in every:
+        names.setdefault(it["email"], Counter())[it["author"]] += 1
+    canon = {e: c.most_common(1)[0][0] for e, c in names.items()}
+    me = Counter()
+    for it in every:
+        it["author"] = canon[it["email"]]
+        it["mine"] = it["email"] in mine
+        if it["mine"]:
+            me[it["author"]] += 1
+    return me.most_common(1)[0][0] if me else ""
+
+
+def full_scan(fetch_paths=None):
+    t0 = time.time()
+    repos = discover_repos()
+    old = {}
+    if os.path.exists(STATUS):
+        try:
+            with open(STATUS, encoding="utf-8") as f:
+                old = json.load(f)
+        except Exception:
+            old = {}
+    # a parseable-but-malformed snapshot (hand-edited, half-written by an old
+    # bug) must not crash this scan: keep only structurally valid records
+    def _valid_rec(r):
+        return (isinstance(r, dict) and isinstance(r.get("name"), str) and r["name"]
+                and isinstance(r.get("items"), list)
+                and all(isinstance(i, dict) and isinstance(i.get("sha"), str)
+                        for i in r["items"]))
+
+    old_recs, old_items = {}, {}
+    old_summary = {}
+    for r in old.get("repos", []):
+        if not _valid_rec(r):
+            continue
+        old_recs[r["name"]] = r
+        old_items.setdefault(r["name"], {})
+        for i in r["items"]:
+            old_items[r["name"]].setdefault(i["sha"], i)
+            if i.get("summary"):
+                old_summary[i["sha"]] = i["summary"]
+    # dedupe: worktrees of the same repo share refs; keep first checkout as primary
+    primary, checkouts = {}, {}
+    for info in repos:
+        primary.setdefault(info["repo"], info)
+        checkouts.setdefault(info["repo"], []).append(info["path"])
+    norm = lambda p: os.path.normcase(os.path.normpath(p))
+    fp = None if fetch_paths is None else {norm(p) for p in fetch_paths}
+
+    def _scan(item):
+        name, info = item
+        need = fp is None or any(norm(c) in fp for c in checkouts[name])
+        return scan_repo(info, fetch=need)
+
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=6) as pool:  # git is I/O-bound: scan repos side by side
+        scanned = list(pool.map(_scan, primary.items()))
+    results = []
+    for (name, info), rec in zip(primary.items(), scanned):
+        # incomplete scan (exception, failed fetch, unreadable branch logs, or
+        # a failed ref enumeration): keep the previous good record — its items,
+        # branch and dirty state — instead of publishing a worse one. The new
+        # scan's diagnostics ride along so the failure stays visible.
+        prev_rec = old_recs.get(name)
+        incomplete = bool(rec.get("error") or rec.get("fetch_error")
+                          or rec.get("refs_error") or rec.get("failed_branches"))
+        if incomplete and prev_rec:
+            # protect ANY previous record — a repo with zero unmerged commits
+            # is a valid state and must not be replaced by a failed scan
+            kept_rec = dict(prev_rec)
+            for k in ("error", "fetch_error", "refs_error", "failed_branches"):
+                if rec.get(k):
+                    kept_rec[k] = rec[k]
+            kept_rec["kept_from"] = old.get("generated_at", "")
+            print(f"kept previous record for {name}: new scan incomplete", flush=True)
+        else:
+            kept_rec = rec
+            for it in rec["items"]:
+                prev = old_items.get(name, {}).get(it["sha"])
+                it["summary"] = (prev or {}).get("summary") or old_summary.get(it["sha"], "")
+        kept_rec["checkouts"] = checkouts[name]
+        # dirty/stash describe only the primary checkout; a secondary worktree
+        # with uncommitted work would be invisible — check every checkout
+        if len(checkouts[name]) > 1:
+            dirty_elsewhere = []
+            extra_files = 0
+            for cp in checkouts[name][1:]:
+                rc_d, st_d, _ = git(cp, "status", "--porcelain", timeout=60)
+                rc_s, stl_d, _ = git(cp, "stash", "list", timeout=15)
+                if rc_d != 0 or rc_s != 0:
+                    # unknown status must not look clean: keep whatever we saw,
+                    # but flag it — the 1 here is a sentinel for "unknown",
+                    # not a file count the UI may present as modified files
+                    extra_files += 1
+                    kept_rec["dirty_unknown"] = True
+                    if os.path.basename(cp) not in dirty_elsewhere:
+                        dirty_elsewhere.append(os.path.basename(cp))
+                    continue
+                n_f = len([l for l in st_d.splitlines() if l.strip()])
+                n_s = len(stl_d.splitlines()) if stl_d else 0
+                if n_f or n_s:
+                    dirty_elsewhere.append(os.path.basename(cp))
+                    extra_files += n_f + n_s
+            if dirty_elsewhere:
+                kept_rec["dirty"] = True
+                kept_rec["dirty_count"] = kept_rec.get("dirty_count", 0) + extra_files
+                kept_rec["dirty_other"] = dirty_elsewhere
+        results.append(kept_rec)
+        rec = kept_rec
+        print(f"scanned {rec['name']}: {len(rec['items'])} unmerged, "
+              f"dirty={rec['dirty']}", flush=True)
+    # safety: if this scan saw FEWER repos than the last one (git hiccups, drive
+    # sleep, config typo), keep the old records so data is never destroyed
+    have = {r["name"] for r in results}
+    kept = 0
+    for name, rec in old_recs.items():
+        if name not in have:
+            rec["stale"] = True
+            results.append(rec)
+            kept += 1
+    if kept:
+        print(f"kept {kept} old repo record(s) missing from this scan", flush=True)
+    me_author = _tag_authors(results)
+    data = {"generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            # _save() compares these to decide which snapshot wins: second
+            # resolution ties would let an older scan overwrite a newer one
+            "gen_ns": time.time_ns(), "pid": os.getpid(),
+            "author": me_author, "long_lived": BASE_BRANCHES, "repos": results,
+            "base_label": (lambda c: max(c, key=c.get) if c else "production")(
+                {b: sum(1 for r in results if r.get("base") == b)
+                 for b in {r.get("base") for r in results if r.get("base")}}),
+            # every failure field, not just error: a failed fetch or ref
+            # enumeration must be visible in the dashboard's error summary
+            "errors": [f"{r['name']}: {r[k]}" for r in results for k in
+                       ("error", "fetch_error", "refs_error") if r.get(k)]
+                      + [f"{r['name']}: branch logs failed: " + ", ".join(r["failed_branches"])
+                         for r in results if r.get("failed_branches")]}
+    # carry over prior analysis: branch summaries survive rescans and are only
+    # replaced when the branch itself changes (analyze_branches)
+    if isinstance(old.get("branch_summaries"), dict):
+        data["branch_summaries"] = old["branch_summaries"]
+    _save(data)
+    total = sum(len(r["items"]) for r in results)
+    print(f"wrote {STATUS}: {len(results)} repos, {total} unmerged commits")
+    log_scan({"ts": time.strftime("%Y-%m-%d %H:%M:%S"), "repos": len(results),
+              "commits": total, "kept_stale": kept,
+              "errors": sum(1 for r in results if r.get("error")),
+              "secs": round(time.time() - t0, 1)})
+    return data
+
+
+# ---------- analysis via an AI: a command-line tool or an HTTP API ----------
+
+def call_api(cfg, prompt, timeout=600):
+    """One OpenAI-compatible chat completion (OpenAI, OpenRouter, Ollama, LM Studio...).
+    Raises RuntimeError with a readable reason; the key never appears in it."""
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+    base = str(cfg.get("api_url") or "").rstrip("/")
+    model = cfg.get("api_model") or ""
+    if not base.startswith(("http://", "https://")) or not model:
+        raise RuntimeError("set the API base URL and model first")
+    key = cfg.get("api_key") or os.environ.get("WORK_TRACKER_API_KEY") or ""
+    headers = {"Content-Type": "application/json", "User-Agent": "work-tracker"}
+    if key:
+        headers["Authorization"] = "Bearer " + key
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *a):  # a redirect would carry the key elsewhere
+            return None
+
+    handlers = [NoRedirect]
+    if urllib.parse.urlsplit(base).hostname in ("localhost", "127.0.0.1", "::1"):
+        handlers.append(urllib.request.ProxyHandler({}))  # a system proxy cannot reach us
+    body = json.dumps({"model": model, "messages": [{"role": "user", "content": prompt}]})
+    req = urllib.request.Request(base + "/chat/completions", body.encode("utf-8"), headers)
+    try:
+        with urllib.request.build_opener(*handlers).open(req, timeout=timeout) as r:
+            text = json.load(r)["choices"][0]["message"]["content"] or ""
+    except urllib.error.HTTPError as e:
+        detail = e.read(300).decode("utf-8", "replace")
+        raise RuntimeError(f"HTTP {e.code}: {detail.replace(key, '***') if key else detail}")
+    except (KeyError, IndexError, TypeError, ValueError):
+        raise RuntimeError("the reply was not an OpenAI-style chat completion")
+    except OSError as e:
+        raise RuntimeError(f"could not reach {base}: {getattr(e, 'reason', e)}")
+    return re.sub(r"(?s)<think>.*?</think>", "", text).strip()
+
+
+def test_agent(cfg):
+    """(ok, text): a one-word request to the chosen agent. Found on PATH is not the same as working."""
+    name = cfg.get("agent")
+    agent = all_agents(cfg).get(name)
+    if not agent:
+        return False, "choose an AI first"
+    prompt = "Reply with the single word OK."
+    if agent.get("api"):
+        try:
+            return True, call_api(cfg, prompt, timeout=60)[:100]
+        except RuntimeError as e:
+            return False, str(e)
+    reply = run_agent(prompt, HERE, timeout=90).strip()
+    return (True, reply[-100:]) if reply else (False, f"{name} gave no answer - run it in a terminal to see why")
+
+
+def set_api(cfg, url=None, model=None, key=None):
+    """Apply API settings; a saved key never follows a changed URL."""
+    if url is not None and url.strip() != (cfg.get("api_url") or ""):
+        cfg["api_url"] = url.strip()
+        cfg.pop("api_key", None)
+    if model is not None:
+        cfg["api_model"] = model.strip()
+    if key and key.strip():
+        cfg["api_key"] = key.strip()
+
+
+def public_config():
+    """The settings as the page may see them: no key, no custom command lines."""
+    cfg = load_config()
+    current = cfg.get("agent")
+    names = [n for n, a in sorted(all_agents(cfg).items())
+             if a.get("api") or n == current or shutil.which(a["argv"][0])]
+    cfg["has_key"] = bool(cfg.pop("api_key", None) or os.environ.get("WORK_TRACKER_API_KEY"))
+    cfg.pop("custom_agents", None)
+    return dict(cfg, agents=["none"] + names, workspace=current_workspace())
+
+
+def run_agent(prompt, cwd, timeout=600):
+    """Run the configured agent windowlessly; returns stdout ('' on failure)."""
+    import shutil
+    cfg = load_config()
+    agent_name = cfg.get("agent", "none")
+    agent = all_agents(cfg).get(agent_name)
+    if not agent:
+        return ""  # "none": no AI summaries
+    if agent.get("api"):
+        try:
+            return call_api(cfg, prompt, timeout)
+        except RuntimeError as e:
+            print(f"api failed: {e}", flush=True)
+            return ""
+    argv_tmpl = agent["argv"]
+    exe = shutil.which(argv_tmpl[0]) or shutil.which(argv_tmpl[0] + ".cmd") or argv_tmpl[0]
+    env = dict(os.environ, **{k: os.path.expanduser(v)
+                              for k, v in agent.get("env", {}).items()})
+    try:
+        if agent.get("stdin"):
+            argv = [exe] + [a.replace("{dir}", cwd) for a in argv_tmpl[1:]]
+            r = subprocess.run(argv, input=prompt, capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", timeout=timeout,
+                               env=env, creationflags=NT_NOWIN)
+        else:
+            flat = " ".join(prompt.split())  # one line: .cmd shims drop newlines
+            argv = [exe] + [a.replace("{dir}", cwd).replace("{prompt}", flat)
+                            for a in argv_tmpl[1:]]
+            r = subprocess.run(argv, capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", timeout=timeout,
+                               env=env, creationflags=NT_NOWIN)
+        if r.returncode != 0:
+            print(f"{agent_name} rc={r.returncode} in {cwd}: "
+                  f"{(r.stderr or r.stdout or '')[:200]}", flush=True)
+            return ""  # never save an error message as a summary
+        return r.stdout or ""
+    except Exception as e:  # noqa: BLE001
+        print(f"{agent_name} failed in {cwd}: {e}", flush=True)
+        return ""
+
+
+def enrich():
+    """One-line plain-English summary per new commit (feeds the service view)."""
+    with open(STATUS, encoding="utf-8") as f:
+        data = json.load(f)
+    if load_config().get("agent", "none") not in all_agents(load_config()):
+        print("no analysis agent configured — skipping summaries"); return
+    todo = [(r, [i for i in r["items"] if not i.get("summary") and i.get("mine")])
+            for r in data["repos"]]
+    todo = [(r, its) for r, its in todo if its]
+    if not todo:
+        print("nothing to enrich"); return
+    cfg = load_config()
+    print(f"analysis agent: {cfg.get('agent', 'codex')}", flush=True)
+    for rec, items in todo:
+        print(f"enriching {rec['name']}: {len(items)} commits", flush=True)
+        _progress({"state": "enriching", "current": rec["name"],
+                   "detail": f"{len(items)} commits needing one-line summaries"})
+        for chunk_start in range(0, len(items), 15):
+            chunk = items[chunk_start:chunk_start + 15]
+            entries = " ;; ".join(f"{i['sha']} | {i['date']} | {i['subject']}"
+                                  for i in chunk)
+            prompt = (f"Summarize these git commits from the {rec['name']} service "
+                      f"that are NOT yet merged to its base branch. "
+                      f"Each entry is <sha> | <date> | <subject> and entries are separated "
+                      f"by ' ;; '.\n"
+                      f"For EACH entry output exactly one line, in this exact format:\n"
+                      f"<sha> - <one short plain-English sentence describing what was "
+                      f"done or fixed>\n"
+                      f"No code, no file names, no jargon beyond the service domain.\n"
+                      f"Entries: {entries}")
+            out = run_agent(prompt, rec["path"])
+            matched = 0
+            for line in out.splitlines():
+                m = re.match(r"^([0-9a-f]{7,40})\s*[-:.\u2013]\s*(.+)", line.strip())
+                if m:
+                    g = m.group(1)
+                    for it in chunk:
+                        if it["sha"].startswith(g[:10]) or g.startswith(it["sha"]):
+                            it["summary"] = _clip(m.group(2).strip(), 300)
+                            matched += 1
+            if matched == 0:  # debug: keep raw output so format drift is visible
+                dbg = os.path.join(HERE, "enrich_debug")
+                os.makedirs(dbg, exist_ok=True)
+                with open(os.path.join(dbg, f"{rec['name']}_{chunk_start}.txt"),
+                          "w", encoding="utf-8") as f:
+                    f.write(f"--stdout--\n{out}")
+        _save(data)  # incremental: keep progress if a later batch dies
+    return
+
+
+def _fp(shas):
+    """Stable fingerprint of a commit set: freshness must key on the actual
+    commits, not on minute-resolution dates (two commits in the same minute,
+    or a push with an older author date, would otherwise look 'current')."""
+    import hashlib
+    return hashlib.sha1("\n".join(sorted(shas)).encode()).hexdigest()[:16]
+
+
+def branch_aggregate(data):
+    """My unmerged commits grouped by branch -> {branch: {subjects, last, repos, shas}}."""
+    agg = {}
+    for r in data["repos"]:
+        for it in r["items"]:
+            if not it.get("mine"):
+                continue  # summaries describe MY work only
+            seen = set()
+            for b in it.get("branches", []):
+                nb = re.sub(r"^(remotes/origin/|heads/|origin/)", "", b)
+                if not nb or nb in BASE_BRANCHES or nb in seen:
+                    continue
+                seen.add(nb)
+                e = agg.setdefault(nb, {"subjects": [], "last": "", "repos": set(),
+                                        "shas": []})
+                e["subjects"].append(f"{it['date']} | "
+                                     f"{it.get('summary') or it['subject']}")
+                e["repos"].add(r["name"])
+                e["shas"].append(it["sha"])
+                e["last"] = max(e["last"], it["date"])
+    for e in agg.values():
+        e["fp"] = _fp(e["shas"])
+    return agg
+
+
+# agent talking about its job instead of doing it
+_CHATTER = re.compile(r"^(i'll (write|summari)|i wasn't able|i couldn't|i don't see|the user wants|the task is|"
+                      r"the workspace only|the \w+ repo isn't)|memory write attempt|due to permission restrictions", re.I)
+
+
+def _bad_summary(s):
+    """Chatter, or a summary the old code chopped at exactly 800 characters."""
+    return len(s) == 800 or bool(_CHATTER.search(s.replace("’", "'")))
+
+
+def _clip(s, n):
+    """At most n characters, ending on a whole sentence (else a whole word)."""
+    if len(s) <= n:
+        return s
+    cut = s[:n]
+    end = max(cut.rfind(c + " ") for c in ".!?")
+    return cut[:end + 1] if end > n // 2 else cut[:n - 1].rsplit(" ", 1)[0] + "…"
+
+
+def _needs_summary(rec, shas):
+    """A summary is outdated only when commits it has not covered exist now (new work).
+    Commits that left the list (merged/pushed) do not make it outdated."""
+    if not rec or not rec.get("summary") or _bad_summary(rec["summary"]):
+        return True
+    covered = set(rec.get("shas", []))
+    return any(s not in covered for s in shas)
+
+
+def analyze_branches(only=None, repo_filter=None):
+    """Plain-English summaries of my unmerged work: one paragraph per branch,
+    plus one per branch×service pair. Only branches/pairs whose latest commit
+    is newer than the stored summary get re-done (replaced in place)."""
+    if load_config().get("agent", "none") not in all_agents(load_config()):
+        return  # no agent configured: nothing to summarise
+    with open(STATUS, encoding="utf-8") as f:
+        data = json.load(f)
+    agg = branch_aggregate(data)
+    # branch x service pairs
+    pairs = {}
+    for r in data["repos"]:
+        if repo_filter and r["name"] != repo_filter:
+            continue
+        for it in r["items"]:
+            if not it.get("mine"):
+                continue
+            # attribute each item to its first non-base branch — same grouping
+            # the dashboard uses, so pair keys always match a visible group
+            nb = next((b for b in (re.sub(r"^(remotes/origin/|heads/|origin/)", "", x)
+                                   for x in it.get("branches", []))
+                       if b and b not in BASE_BRANCHES), None)
+            if not nb or (only and nb != only):
+                continue
+            e = pairs.setdefault((r["name"], nb),
+                                 {"subjects": [], "last": "", "path": r["path"],
+                                  "shas": []})
+            e["subjects"].append(f"{it['date']} | "
+                                 f"{it.get('summary') or it['subject']}")
+            e["shas"].append(it["sha"])
+            e["last"] = max(e["last"], it["date"])
+    for e in pairs.values():
+        e["fp"] = _fp(e["shas"])
+    bs = data.setdefault("branch_summaries", {})
+    ps = data.setdefault("pair_summaries", {})
+    jobs = []  # (store, key, fp, subjects, cwd, prompt_label)
+    for b, e in agg.items():
+        if only and b != only:
+            continue
+        if repo_filter:
+            continue  # branch-level summary spans services
+        if only or _needs_summary(bs.get(b), e["shas"]):  # asked for by name: redo
+            cwd = next((r["path"] for r in data["repos"]
+                        if r["name"] in e["repos"]), None)
+            jobs.append((bs, b, e["fp"], e["subjects"], e["shas"], cwd or HERE,
+                         f"Branch '{b}' has these items of work (my commits, not yet "
+                         f"in the base branch), across repos: {', '.join(sorted(e['repos']))}."))
+    for (svc, b), e in pairs.items():
+        if only or _needs_summary(ps.get(f"{svc}::{b}"), e["shas"]):
+            jobs.append((ps, f"{svc}::{b}", e["fp"], e["subjects"], e["shas"], e["path"],
+                         f"Branch '{b}' in repo '{svc}' has "
+                         f"these items of my work, not yet in the base branch."))
+    if not only and not repo_filter:
+        # prune pair summaries whose branch no longer groups any commit here
+        for k in list(ps):
+            svc, _, b = k.partition("::")
+            if (svc, b) not in pairs:
+                del ps[k]
+    if not jobs:
+        print("summaries up to date"); _progress({"state": "idle"}); return
+    cfg = load_config()
+    print(f"analyzing {len(jobs)} item(s) with {cfg.get('agent', 'codex')}", flush=True)
+    for done, (store, key, fp, subjects, shas, cwd, label) in enumerate(jobs):
+        _progress({"state": "running", "total": len(jobs), "done": done,
+                   "current": key, "agent": cfg.get("agent", "codex")})
+        prev = (store.get(key) or {}).get("summary")
+        prev_shas = set((store.get(key) or {}).get("shas", []))
+        if prev and (only or _bad_summary(prev)):  # rewrite from scratch, don't build on it
+            prev, prev_shas = None, set()
+        new_shas = []
+        # a piped prompt has no command-line limit
+        batch = 200 if all_agents(cfg).get(cfg.get("agent", ""), {}).get("stdin") else 60
+        if prev:
+            # update in context: feed the existing summary + only the commits
+            # the previous summary had not seen (set difference, not dates)
+            new_shas = [s for s in shas if s not in prev_shas][:batch]
+            fresh = [t for t, sha in zip(subjects, shas) if sha in new_shas]
+            prompt = (label + "\nCurrent summary of this work:\n" + prev +
+                      "\n\nNew work items since that summary (date | work item):\n" +
+                      ("\n".join(fresh) if fresh else "(none — the summary is current, "
+                       "restate it) ") +
+                      "\n\nOutput an UPDATED version of the summary that also covers "
+                      "the new items. ONE short paragraph (2-4 sentences, plain "
+                      "English, no code/file names). Output only the paragraph.")
+        else:
+            lines = subjects[:batch]  # cap prompt size on huge branches
+            prompt = (label + "\nEntries (date | work item):\n" + "\n".join(lines) +
+                      "\n\nWrite ONE short paragraph (2-4 sentences, plain English, no "
+                      "code/file names) summarizing what was done. Output only the "
+                      "paragraph.")
+        out = run_agent(prompt, cwd, timeout=300)
+        para = " ".join(l.strip() for l in out.splitlines()
+                        if l.strip() and not l.strip().startswith("#"))
+        if para and _bad_summary(para):
+            print(f"{key}: agent did not summarize, kept the old one: {para[:80]}", flush=True)
+        elif para:
+            # the prompt only ever showed the first 60 entries: record the
+            # COVERED shas AND their fingerprint — a full-set fp would mark a
+            # truncated summary current and the omitted commits would never be
+            # re-summarized. On the next run the fp mismatch re-queues the job
+            # and the update path feeds the previously-uncovered commits
+            # keep what it already covered (still present) + this run's batch, so a branch
+            # with >60 commits converges over runs instead of being outdated forever
+            covered = [s for s in shas if s in prev_shas] + new_shas if prev else shas[:batch]
+            store[key] = {"summary": _clip(para, 1200), "fp": _fp(covered), "shas": covered,
+                          "ts": time.strftime("%Y-%m-%d %H:%M:%S")}
+            print(f"analyzed {key}: {para[:80]}...", flush=True)
+            _save(data)
+    _progress({"state": "idle"})
+    return
+
+
+class _FileLock:
+    """Cross-process mutual exclusion via an O_EXCL lock file (the worker and
+    the server are separate processes, so a threading.Lock is not enough).
+    acquire() is non-blocking by default: returns False if another process
+    holds it. Stale locks (owner pid dead) are reclaimed automatically."""
+
+    def __init__(self, path):
+        self.path = path
+        self.held = False
+        self.tok = ""
+
+    def acquire(self, blocking=False):
+        if self.held:
+            return True
+        self.tok = f"{os.getpid()}.{time.time_ns()}.{os.urandom(4).hex()}"
+        deadline = time.time() + (30 if blocking else 0)
+        while True:
+            try:
+                fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                os.write(fd, self.tok.encode())
+                os.close(fd)
+                self.held = True
+                return True
+            except FileExistsError:
+                # capture the exact contents we judged: the reclaim must only
+                # delete the lock if the file STILL holds those bytes, or two
+                # processes seeing the same dead owner could delete each
+                # other's freshly acquired lock
+                try:
+                    with open(self.path) as f:
+                        owner = f.read()
+                    alive = _pid_alive(int(owner.strip().split(".")[0]))
+                except (OSError, ValueError):
+                    alive, owner = True, None  # unreadable: assume someone owns it
+                if not alive:
+                    # owner pid dead: reclaim even if the file's contents were
+                    # clobbered after creation, or a crashed holder's lock is
+                    # held forever
+                    try:
+                        with open(self.path) as f:
+                            still = f.read()
+                        if still == owner:
+                            os.remove(self.path)
+                            continue  # reclaim and retry immediately
+                    except OSError:
+                        pass
+                if time.time() >= deadline:
+                    return False
+                time.sleep(0.5)
+
+    def release(self):
+        if not self.held:
+            return
+        self.held = False
+        # remove only if the file still holds OUR token: a stale-reclaim could
+        # have deleted our lock and another process replaced it in between.
+        # the handle MUST be closed before os.remove — on Windows a file with
+        # an open handle cannot be deleted (WinError 32), and the with-block
+        # keeps it open until AFTER the body runs
+        try:
+            with open(self.path) as f:
+                mine = f.read().strip() == self.tok
+            if mine:
+                os.remove(self.path)
+        except (OSError, ValueError):
+            pass
+
+    def __enter__(self):
+        if not self.acquire(blocking=True):
+            raise TimeoutError(f"could not acquire {self.path}")
+        return self
+
+    def __exit__(self, *exc):
+        self.release()
+        return False
+
+
+# ponytail: file locks, not threading.Lock — the worker and the serve process
+# are separate processes and both save/analyze; scans are minutes-scale, rare.
+# _FileLock is per-INSTANCE re-entrant (held flag), so within ONE process a
+# second thread must use a DIFFERENT instance to be excluded — the handler
+# therefore creates a fresh instance per request and hands it to the job.
+_JOB_LOCK = _FileLock(os.path.join(HERE, "analyze.lock"))      # worker
+_JOB_LOCK_CLI = _FileLock(os.path.join(HERE, "analyze.lock"))  # CLI entry points
+_ANALYZE_LOCK_PATH = os.path.join(HERE, "analyze.lock")
+_SAVE_LOCK_PATH = os.path.join(HERE, "save.lock")
+
+
+def _save(data):
+    # merge with the file as it is RIGHT NOW: a worker/serve process may hold an
+    # older snapshot (it loaded data minutes ago) and must not clobber fresher
+    # scans or repos it never saw. Per repo the newer generated_at wins; repos
+    # only one side has are kept; summaries merge newest-ts-per-key.
+    # FRESH _FileLock instance per call: the shared module-level instance
+    # would report held=True to a second thread in THIS process and let both
+    # enter the read-merge-write at once (same re-entrancy trap as /api/analyze)
+    with _FileLock(_SAVE_LOCK_PATH):  # read-merge-write is one critical section
+        try:
+            with open(STATUS, encoding="utf-8") as f:
+                disk = json.load(f)
+        except Exception:
+            disk = None
+        if disk and disk is not data:
+            # newer wins by nanosecond generation, tie-broken by pid so two
+            # scans in the same nanosecond-window still resolve deterministically
+            def gen_key(d):
+                return (d.get("gen_ns", 0), d.get("pid", 0))
+            new_gen, disk_gen = gen_key(data), gen_key(disk)
+            disk_recs = {r["name"]: r for r in disk.get("repos", [])
+                         if isinstance(r, dict) and isinstance(r.get("name"), str)}
+            merged, seen = [], set()
+            for r in data["repos"]:
+                seen.add(r["name"])
+                d = disk_recs.get(r["name"])
+                merged.append(d if (d and disk_gen > new_gen) else r)
+            for name, r in disk_recs.items():
+                if name not in seen:
+                    r = dict(r)
+                    r["stale"] = True
+                    merged.append(r)
+            data = dict(data)
+            data["repos"] = merged
+            for key in ("branch_summaries", "pair_summaries"):
+                m = dict(disk.get(key) or {})
+                for k, v in (data.get(key) or {}).items():
+                    old = m.get(k)
+                    if not old or v.get("ts", "") >= old.get("ts", ""):
+                        m[k] = v
+                data[key] = m
+        blob = json.dumps(data, indent=1)
+        # publish both copies from ONE blob, each atomically, so the served
+        # JSON and the file:// <script> never disagree about what they hold
+        _atomic_write(STATUS, blob)
+        _atomic_write(os.path.join(HERE, "work_status.js"),
+                      "window.DATA=" + blob + ";")
+    n = sum(1 for r in data["repos"] for i in r["items"] if i.get("summary"))
+    print(f"saved: {n}/{sum(len(r['items']) for r in data['repos'])} summarized", flush=True)
+
+
+# ---------- hook / worker / queue ----------
+
+def _pid_alive(pid):
+    """True if pid exists (Windows: open handle; POSIX: signal 0)."""
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        k32 = ctypes.windll.kernel32
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not h:
+            return False
+        try:
+            code = wintypes.DWORD()
+            k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            k32.GetExitCodeProcess(h, ctypes.byref(code))
+            return code.value == 259  # STILL_ACTIVE
+        finally:
+            k32.CloseHandle(h)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # exists, owned by someone else
+
+
+def _worker_alive(lock=LOCK):
+    if not os.path.exists(lock):
+        return False
+    # lock holds the worker's PID; mtime is its heartbeat (touched each loop).
+    # Stale = heartbeat old AND pid dead — never delete a live worker's lock
+    try:
+        with open(lock) as f:
+            pid = int(f.read().strip())
+    except (OSError, ValueError):
+        # malformed lock: nothing owns it, but it must go or hook()'s O_EXCL
+        # create fails forever and queued work is stranded
+        try:
+            os.remove(lock)
+        except OSError:
+            pass
+        return False
+    stale = time.time() - os.path.getmtime(lock) > 300
+    if stale and not _pid_alive(pid):
+        os.remove(lock)
+        return False
+    return True
+
+
+def _recover_processing():
+    """Pick up queue entries left in .processing files by a worker that died
+    mid-rotation (crash between rename and scan): merge them back so the work
+    is not silently lost."""
+    try:
+        leftovers = glob.glob(QUEUE + ".*.processing")
+    except OSError:
+        return
+    for p in leftovers:
+        try:
+            with open(p, encoding="utf-8") as f:
+                lines = f.read()
+            if lines.strip():
+                with open(QUEUE, "a", encoding="utf-8") as q:
+                    q.write(lines if lines.endswith("\n") else lines + "\n")
+            os.remove(p)
+            print(f"recovered {p}", flush=True)
+        except OSError:
+            pass
+
+
+def _tracks(data_dir, top, url):
+    """Does the workspace stored in data_dir track the repo at top? Same rule as discover_repos()."""
+    try:
+        with open(os.path.join(data_dir, "config.json"), encoding="utf-8") as f:
+            cfg = json.load(f)
+        root = cfg.get("root") or ""
+    except (OSError, ValueError, AttributeError):
+        return False
+    norm = lambda p: os.path.normcase(os.path.abspath(p))
+    if not root or norm(root) not in (norm(top), norm(os.path.dirname(top))):
+        return False
+    filters = [x.strip() for x in str(cfg.get("remote_filter") or "").split(",") if x.strip()]
+    return not filters or any(x in url for x in filters)
+
+
+def hook():
+    """Runs inside a repo on commit/merge/push. One hook command serves every
+    workspace: queue the repo in each one that tracks it."""
+    cwd = os.getcwd()
+    rc, out, _ = git(cwd, "rev-parse", "--show-toplevel", "--git-common-dir", timeout=15)
+    lines = out.splitlines()
+    if rc != 0 or len(lines) < 2:
+        return
+    top = os.path.normpath(lines[0])
+    common = os.path.normpath(os.path.join(cwd, lines[1]))
+    if os.path.basename(common) == ".git":  # a linked worktree counts as its main repo
+        top = os.path.dirname(common)
+    url = git(top, "remote", "get-url", "origin", timeout=15)[1]
+    if _DATA_ARG:
+        targets = [HERE]
+    else:
+        default = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "WorkTracker")
+        dirs = [default, _BASE] + [os.path.join(_WS_ROOT, n) for n in list_workspaces()]
+        targets = [d for d in dict.fromkeys(dirs) if _tracks(d, top, url)]
+    for d in targets:
+        _queue(d, top)
+
+
+def _queue(data_dir, repo):
+    lock = os.path.join(data_dir, "worker.lock")
+    with open(os.path.join(data_dir, "queue.jsonl"), "a", encoding="utf-8") as f:
+        f.write(json.dumps({"repo": repo, "ts": time.time()}) + "\n")
+    if _worker_alive(lock):
+        print("queued (worker running)")
+        return
+    # claim the lock with a THROWAWAY pid: O_EXCL makes this the atomic
+    # "no worker yet" gate. The hook's own pid must NOT go in: the worker
+    # removes the lock only when it holds its own pid, and the hook dies
+    # long before the worker does.
+    try:
+        fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        return  # another hook claimed it first
+    os.write(fd, b"0")
+    os.close(fd)
+    creationflags = (0x08 | 0x200 | NT_NOWIN) if os.name == "nt" else 0  # DETACHED|NEW_PROCESS_GROUP|NO_WINDOW
+    with open(os.path.join(data_dir, "worker.log"), "a") as log:
+        subprocess.Popen(self_cmd("worker", data=data_dir), creationflags=creationflags,
+                         env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1"),  # outlives this exe: own unpack dir
+                         stdout=log, stderr=subprocess.STDOUT, cwd=data_dir)
+    print("worker spawned")
+
+
+def worker():
+    _recover_processing()
+    last_activity, last_full = time.time(), 0  # first pass fetches everything
+    try:
+        while True:
+            try:
+                # heartbeat + claim the lock with OUR pid (the hook left a
+                # placeholder); only the owner may remove it later.
+                # atomic replace: open(...,"w") truncates first, and a hook
+                # reading an empty file would call the lock malformed and
+                # spawn a second worker
+                if os.path.exists(LOCK):
+                    _atomic_write(LOCK, str(os.getpid()))
+            except OSError:
+                pass
+            time.sleep(WORKER_DEBOUNCE_S)
+            paths = set()
+            proc = None
+            if os.path.exists(QUEUE):
+                proc = f"{QUEUE}.{os.getpid()}.processing"
+                try:
+                    os.rename(QUEUE, proc)  # rotate first: appends during the scan
+                    with open(proc, encoding="utf-8") as f:  # land in the fresh QUEUE
+                        for line in f:
+                            try:
+                                paths.add(json.loads(line)["repo"])
+                            except Exception:
+                                pass
+                except OSError:
+                    pass  # _recover_processing() picks it up if we die here
+                # NB: proc is removed only AFTER the scan below succeeds —
+                # deleting it here would lose the entries if the scan crashes
+            if paths:
+                last_activity = time.time()
+                print(f"[{time.strftime('%H:%M:%S')}] scanning {len(paths)} repo(s)", flush=True)
+                # fetch only the repos that changed, but refresh every base
+                # branch at least every 15 min (teammates merge in other repos too)
+                everything = time.time() - last_full > 900
+                full_scan(fetch_paths=None if everything else paths)
+                if everything:
+                    last_full = time.time()
+                if proc:
+                    try:  # scan done: the queue entries are consumed
+                        os.remove(proc)
+                    except OSError:
+                        pass
+                # must be fresh, not just the ones with local commits.
+                # _JOB_LOCK is file-based so a manual /api/analyze in the
+                # server process and this worker can never run agents at once
+                if _JOB_LOCK.acquire(blocking=False):
+                    try:
+                        for fn in (enrich, analyze_branches):
+                            try:
+                                fn()
+                            except Exception as e:
+                                print(f"{fn.__name__} skipped:", e)
+                    finally:
+                        _JOB_LOCK.release()
+                else:
+                    print("manual analysis running — skipping worker analysis", flush=True)
+            elif time.time() - last_activity > WORKER_IDLE_EXIT_S:
+                break
+            # heartbeat again AFTER the iteration: a scan+analysis pass can run
+            # for minutes, and a stale-looking lock invites a second worker
+            try:
+                os.utime(LOCK, None)
+            except OSError:
+                pass
+    finally:
+        # only remove OUR lock — a newer worker's lock must survive us.
+        # read+close first: Windows refuses to delete an open file
+        try:
+            with open(LOCK) as f:
+                mine = int(f.read().strip()) == os.getpid()
+            if mine:
+                os.remove(LOCK)
+        except (OSError, ValueError):
+            pass
+
+
+HOOK_TMPL = """#!/bin/sh
+# work-tracker: queue this repo for status rescan (batched, debounced)
+({cmd} hook </dev/null >/dev/null 2>&1 &)
+"""
+
+
+def install_hooks():
+    argv = self_cmd()
+    if "--data" in argv:  # the hook names no workspace: hook() finds them
+        i = argv.index("--data")
+        del argv[i:i + 2]
+    cmd = " ".join('"%s"' % a.replace("\\", "/") for a in argv)
+    line = HOOK_TMPL.format(cmd=cmd).splitlines()[-1]  # background: git must not wait for us
+    ours = re.compile(r"(# work-tracker:[^\n]*\n)[^\n]* hook [^\n]*")
+    n = 0
+    seen = set()
+    for info in discover_repos():
+        rc, common, _ = git(info["path"], "rev-parse", "--git-common-dir", timeout=15)
+        # git prints a path relative to the repo ('.git'): resolve it against the repo, not our cwd
+        hooks_dir = os.path.normpath(os.path.join(info["path"], common, "hooks")) if rc == 0 else None
+        if not hooks_dir or hooks_dir in seen:
+            continue
+        seen.add(hooks_dir)
+        os.makedirs(hooks_dir, exist_ok=True)
+        for hk in ("post-commit", "post-merge", "pre-push"):  # pre-push: the worker's debounce lets the push finish before it fetches
+            p = os.path.join(hooks_dir, hk)
+            body = HOOK_TMPL.format(cmd=cmd)
+            if os.path.exists(p):
+                with open(p, encoding="utf-8", errors="surrogateescape") as f:
+                    old = f.read()
+                if "# work-tracker:" in old:  # ours: repoint it, leave the rest of the file alone
+                    new = ours.sub(lambda m: m.group(1) + line, old)
+                    if new == old:
+                        continue
+                else:
+                    new = old + "\n" + body
+                with open(p, "w", encoding="utf-8", errors="surrogateescape", newline="\n") as f:
+                    f.write(new)
+            else:
+                with open(p, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(body)
+            if os.name != "nt":
+                os.chmod(p, os.stat(p).st_mode | 0o111)  # git skips non-executable hooks
+            n += 1
+    print(f"installed/updated {n} hook files across {len(seen)} hook dirs")
+    return n, len(seen)
+
+
+_analyze_running = False
+PROGRESS = os.path.join(HERE, "analyze_progress.json")
+
+
+def _progress(obj):
+    """Tiny state file the dashboard polls to show what the analysis is doing."""
+    try:
+        obj["ts"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        with open(PROGRESS, "w", encoding="utf-8") as f:
+            json.dump(obj, f)
+    except OSError:
+        pass
+
+
+def read_progress():
+    """The progress file, but "idle" if whoever wrote it is gone (crash, closed mid-scan)."""
+    try:
+        with open(PROGRESS, encoding="utf-8") as f:
+            prog = json.load(f)
+    except Exception:
+        return {"state": "idle"}
+    if prog.get("state") != "idle" and not (_analyze_running or _worker_alive()):
+        return {"state": "idle"}
+    return prog
+
+
+def activity():
+    """What the background services are doing: progress file, hook-worker state, queued repos, log tail."""
+    prog = read_progress()
+
+    def repos(paths):
+        out = []
+        for p in paths:
+            try:
+                with open(p, encoding="utf-8") as f:
+                    for line in f:
+                        try:
+                            out.append(os.path.basename(json.loads(line)["repo"].rstrip("/\\")))
+                        except Exception:
+                            pass
+            except OSError:
+                pass
+        return sorted(set(out))
+
+    try:
+        with open(os.path.join(HERE, "worker.log"), encoding="utf-8", errors="replace") as f:
+            log = [l.rstrip() for l in f.readlines()[-8:]]
+    except OSError:
+        log = []
+    return {"progress": prog, "worker": _worker_alive(), "analysis": _analyze_running,
+            "waiting": repos([QUEUE]), "scanning": repos(glob.glob(QUEUE + ".*.processing")),
+            "debounce": WORKER_DEBOUNCE_S, "log": log}
+
+
+def _analyze_job(body, lock):
+    """Manual trigger: scan + summaries, on everything or one repo/branch.
+    The caller (HTTP handler) acquires its OWN _FileLock instance BEFORE
+    starting the job and hands that instance over here; the lock is released
+    in the finally block. Acquiring here too would let two concurrent
+    requests both report started:true — one would then silently no-op.
+    (Each instance tracks held/token itself, so the SAME instance must
+    release what it acquired.)"""
+    global _analyze_running
+    _analyze_running = True
+    try:
+        branch = body.get("branch")
+        if not branch:  # full run: rescan + commit summaries + branch summaries
+            _progress({"state": "scanning", "current": "", "detail": "fetching + scanning all repos"})
+            full_scan(fetch_paths=None)  # fetch origin/production everywhere first
+            enrich()
+        analyze_branches(only=branch, repo_filter=body.get("repo"))
+    finally:
+        _analyze_running = False
+        lock.release()
+
+
+_last_alive = time.time()  # heartbeat from the open dashboard page
+
+
+def _up(port):
+    import urllib.request
+    try:
+        urllib.request.build_opener(urllib.request.ProxyHandler({})).open(f"http://127.0.0.1:{port}/api/config", timeout=2)  # never via a system proxy
+        return True
+    except Exception:
+        return False
+
+
+def _detached():
+    """Popen keywords for a child that outlives us (creationflags exists only on Windows)."""
+    if os.name == "nt":
+        return {"creationflags": NT_NOWIN | 0x200}  # NEW_PROCESS_GROUP
+    return {"start_new_session": True}
+
+
+def _browser():
+    """Edge ships with Windows; Chrome is the fallback. Either can open a chromeless app window."""
+    for env, rel in (("ProgramFiles(x86)", r"Microsoft\Edge\Application\msedge.exe"),
+                     ("ProgramFiles", r"Microsoft\Edge\Application\msedge.exe"),
+                     ("ProgramFiles", r"Google\Chrome\Application\chrome.exe"),
+                     ("ProgramFiles(x86)", r"Google\Chrome\Application\chrome.exe"),
+                     ("LocalAppData", r"Google\Chrome\Application\chrome.exe")):
+        p = os.path.join(os.environ.get(env, ""), rel)
+        if os.environ.get(env) and os.path.exists(p):
+            return p
+    for name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge"):
+        p = shutil.which(name)  # Linux
+        if p:
+            return p
+    for app_name in ("Google Chrome", "Microsoft Edge", "Chromium"):  # macOS
+        p = f"/Applications/{app_name}.app/Contents/MacOS/{app_name}"
+        if os.path.exists(p):
+            return p
+    return None
+
+
+def _free_port():
+    import socket
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _need_git():
+    import shutil
+    if shutil.which("git"):
+        return
+    msg = "Work Tracker needs Git, which was not found on this PC.\n\nInstall it from https://git-scm.com/downloads and reopen the app."
+    try:
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(0, msg, "Work Tracker", 0x10)
+    except Exception:
+        print(msg)
+    os._exit(1)
+
+
+def app(port=0):
+    """The one-click entry point: dashboard server + its own window in ONE process.
+    Closing the window ends the program (the server dies with it). Always its own
+    server on a free port (port=0), so a stale server on 8420 is never reused."""
+    _need_git()
+    port = port or _free_port()
+    if current_workspace():  # remembered: the next plain launch reopens it
+        try:
+            with open(_LAST_WS, "w", encoding="utf-8") as f:
+                f.write(current_workspace())
+        except OSError:
+            pass
+    with open(os.path.join(HERE, "server.port"), "w") as f:
+        f.write(str(port))
+    own = True
+    if own:
+        threading.Thread(target=serve, args=(port,), daemon=True).start()
+        for _ in range(40):  # wait up to ~10s for the server
+            if _up(port):
+                break
+            time.sleep(0.25)
+        # fresh data on open: rescan if the last scan is older than 10 min
+        try:
+            stale = time.time() - os.path.getmtime(STATUS) > 600
+        except OSError:
+            stale = True
+        lock = _FileLock(_ANALYZE_LOCK_PATH)
+        if stale and lock.acquire(blocking=False):
+            threading.Thread(target=_analyze_job, args=({}, lock), daemon=True).start()
+    url = f"http://127.0.0.1:{port}/"
+    exe = _browser()
+    if exe:
+        # own profile dir => a separate browser process that lives exactly as long
+        # as this window, so wait() returns when the user closes it
+        t0 = time.time()
+        win = subprocess.Popen([exe, f"--app={url}", "--window-size=1320,880",
+                                f"--user-data-dir={os.path.join(HERE, 'window-profile')}",
+                                "--no-first-run", "--no-default-browser-check",
+                                "--disable-extensions", "--disable-sync"])
+        win.wait()
+        if time.time() - t0 > 5:  # a quick return = Edge handed the window to a running instance
+            while _analyze_running:  # let a running analysis finish and save
+                time.sleep(2)
+            os._exit(0)
+        while True:  # keep serving that window; the heartbeat watchdog ends us when it closes
+            time.sleep(3600)
+    import webbrowser
+    webbrowser.open(url)  # no Edge/Chrome: a normal tab; the heartbeat watchdog ends us
+    while own:
+        time.sleep(3600)
+
+
+def serve(port=8420):
+    global _last_alive
+    os.chdir(HERE)
+    _last_alive = time.time()
+    import http.server, socketserver
+
+    def watchdog():
+        # exit ~90s after the last browser tab stops pinging (app closed),
+        # unless an analysis is mid-run — it finishes and saves first.
+        # 90s: Chrome throttles background-tab timers to ~1/min, so keep a margin
+        while True:
+            time.sleep(10)
+            if time.time() - _last_alive > 90 and not _analyze_running:
+                print("dashboard closed — exiting", flush=True)
+                os._exit(0)
+
+    threading.Thread(target=watchdog, daemon=True).start()
+
+    class Handler(http.server.SimpleHTTPRequestHandler):
+        def _reply(self, code, obj):
+            data = json.dumps(obj).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _local(self):
+            """DNS-rebinding guard: Host/Origin must name a loopback host.
+            Host is a bare authority (no scheme) — urlsplit needs a scheme or
+            it parses '127.0.0.1:8420' as scheme+path; strip the port by hand."""
+            def host_of(v):
+                v = (v or "").strip()
+                if "://" in v:
+                    import urllib.parse
+                    return (urllib.parse.urlsplit(v).hostname or "").lower()
+                return v.rsplit(":", 1)[0].lower() if v.count(":") == 1 else v.lower()
+            host = host_of(self.headers.get("Host"))
+            origin = host_of(self.headers.get("Origin"))
+            return host in ("127.0.0.1", "localhost", "::1") \
+                and origin in ("", "127.0.0.1", "localhost", "::1")
+
+        # ponytail: only the files the dashboard actually loads are served;
+        # the rest of this directory (configs, logs, history) stays private
+        STATIC_OK = {"index.html", "app.css", "app.js", "work_status.json", "work_status.js"}
+
+        def translate_path(self, path):
+            # UI files come from the bundle, scan results from the data folder
+            name = os.path.basename(path.split("?", 1)[0])
+            return os.path.join(RES if name in ("app.css", "app.js") else HERE, name)
+
+        def do_GET(self):
+            global _last_alive
+            _last_alive = time.time()  # any API hit means a dashboard page is open
+            if not self._local():
+                self.send_error(403)
+                return
+            if self.path.startswith("/api/config"):
+                self._reply(200, public_config())
+            elif self.path.startswith("/api/ls"):
+                import urllib.parse
+                q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                self._reply(200, list_dir((q.get("path") or [""])[0]))
+            elif self.path.startswith("/api/workspaces"):
+                self._reply(200, {"current": current_workspace(), "list": list_workspaces()})
+            elif self.path.startswith("/api/remotes"):
+                import urllib.parse
+                q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                self._reply(200, {"remotes": remotes_in((q.get("path") or [load_config().get("root") or ""])[0])})
+            elif self.path.startswith("/api/activity"):
+                self._reply(200, activity())
+            elif self.path.startswith("/api/progress"):
+                self._reply(200, read_progress())
+            elif self.path.startswith("/api/scans"):
+                try:
+                    with open(HISTORY, encoding="utf-8") as f:
+                        hist = json.load(f)
+                except Exception:
+                    hist = []
+                self._reply(200, {"scans": hist if isinstance(hist, list) else []})
+            elif self.path.startswith("/api/meta"):
+                # lets the open page notice hook-driven data updates fast.
+                # key stays "mtime" (string) so the dashboard needs no change;
+                # the value is a per-publication generation stamp, not a clock —
+                # two writes in the same second still differ
+                try:
+                    st = os.stat(STATUS)
+                    m = f"{st.st_mtime_ns}-{st.st_size}"
+                except OSError:
+                    m = "0"
+                self._reply(200, {"mtime": m})
+            elif self.path.split("?", 1)[0] in ("/", "/index.html"):
+                self.do_GET_index()  # root serves the token-injected page
+            elif os.path.basename(self.path.split("?", 1)[0]) not in self.STATIC_OK:
+                self.send_error(404)
+            else:
+                super().do_GET()
+
+        def do_POST(self):
+            try:
+                global _last_alive
+                if not self._local():
+                    self.send_error(403)
+                    return
+                if self.headers.get("X-Wt-Token") != API_TOKEN:
+                    # per-process token, injected into the served index.html:
+                    # a cross-site form can't set it (custom header => preflight)
+                    self._reply(403, {"ok": False, "error": "bad token"})
+                    return
+                try:
+                    n = int(self.headers.get("Content-Length", 0) or 0)
+                except ValueError:
+                    n = 0
+                if n < 0 or n > (1 << 20):  # reject, never silently truncate
+                    # drain what the client already sent, else the reply RSTs
+                    # the connection mid-upload and the client sees an abort
+                    try:
+                        left = n
+                        while left > 0:
+                            chunk = self.rfile.read(min(left, 65536))
+                            if not chunk:
+                                break
+                            left -= len(chunk)
+                    except Exception:
+                        pass
+                    self._reply(413, {"ok": False, "error": "body too large"})
+                    return
+                try:
+                    body = json.loads(self.rfile.read(n) or b"{}")
+                except Exception:
+                    self._reply(400, {"ok": False, "error": "invalid JSON"})
+                    return
+                if not isinstance(body, dict):  # body.get() below assumes an object
+                    self._reply(400, {"ok": False, "error": "body must be a JSON object"})
+                    return
+                if self.path == "/api/alive":
+                    _last_alive = time.time()
+                    self._reply(200, {"ok": True})
+                elif self.path == "/api/hooks":
+                    n, dirs = install_hooks()
+                    self._reply(200, {"ok": True, "files": n, "repos": dirs})
+                elif self.path == "/api/workspace":
+                    ok, made, err = open_workspace(body.get("name", ""))
+                    self._reply(200 if ok else 400, {"ok": ok, "shortcut": made, "error": err})
+                elif self.path == "/api/test-agent":
+                    ok, text = test_agent(load_config())
+                    self._reply(200, {"ok": ok, ("reply" if ok else "error"): text})
+                elif self.path == "/api/config":
+                    cfg = load_config()
+                    before = (cfg.get("root"), cfg.get("remote_filter"))
+                    if body.get("agent") in all_agents(cfg) or body.get("agent") == "none":
+                        cfg["agent"] = body["agent"]
+                    url, model, key = (body.get(k) if isinstance(body.get(k), str) else None
+                                       for k in ("api_url", "api_model", "api_key"))
+                    if url and not url.strip().startswith(("http://", "https://")):
+                        self._reply(400, {"ok": False, "error": "the API URL must start with http:// or https://"})
+                        return
+                    set_api(cfg, url, model, key)
+                    if body.get("source") in ("remote", "local"):
+                        cfg["source"] = body["source"]
+                    if isinstance(body.get("base_branch"), str):
+                        cfg["base_branch"] = body["base_branch"].strip() or "auto"
+                    if isinstance(body.get("remote_filter"), str):
+                        cfg["remote_filter"] = body["remote_filter"].strip()
+                    if isinstance(body.get("root"), str) and body["root"].strip():
+                        if not os.path.isdir(body["root"]):
+                            self._reply(400, {"ok": False, "error": "that folder does not exist"})
+                            return
+                        cfg["root"] = body["root"]
+                    if not cfg.get("root"):
+                        self._reply(400, {"ok": False, "error": "choose a root folder first"})
+                        return
+                    with open(CONFIG, "w", encoding="utf-8") as f:
+                        json.dump(cfg, f, indent=1)
+                    if before != (cfg.get("root"), cfg.get("remote_filter")):
+                        # tracking a different set of repos: drop the old results so
+                        # the keep-old-records safety net cannot resurrect them
+                        for fn in ("work_status.json", "work_status.js"):
+                            try:
+                                os.remove(os.path.join(HERE, fn))
+                            except OSError:
+                                pass
+                    self._reply(200, {"ok": True, "config": cfg})
+                elif self.path == "/api/analyze":
+                    # acquire BEFORE acknowledging: two concurrent requests
+                    # must not both report started:true (one would no-op).
+                    # FRESH instance per request: a shared module-level
+                    # _FileLock would report held=True to the handler's own
+                    # thread and let concurrent requests slip past
+                    job_lock = _FileLock(_ANALYZE_LOCK_PATH)
+                    if not job_lock.acquire(blocking=False):
+                        self._reply(409, {"ok": False, "error": "analysis already running"})
+                    else:
+                        try:
+                            threading.Thread(target=_analyze_job, args=(body, job_lock),
+                                             daemon=True).start()
+                        except Exception:
+                            # thread never runs -> its finally never releases
+                            # the lock: release it here or it stays stranded
+                            # (same live pid, so stale reclamation won't help)
+                            job_lock.release()
+                            raise
+                        self._reply(200, {"ok": True, "started": True})
+                else:
+                    self._reply(404, {"error": "unknown endpoint"})
+            except Exception as e:  # noqa: BLE001
+                try:
+                    self._reply(500, {"error": str(e)[:200]})
+                except Exception:
+                    pass
+
+        def end_headers(self):
+            # never let the browser cache the page: an old cached copy without
+            # the heartbeat would get the server watchdog-killed after 90s
+            self.send_header("Cache-Control", "no-store")
+            super().end_headers()
+
+        def do_GET_index(self):
+            # the only dynamic static file: inject the per-process POST token
+            with open(os.path.join(RES, "index.html"), encoding="utf-8") as f:
+                html = f.read().replace("__WT_TOKEN__", API_TOKEN)
+            data = html.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, format, *args):  # noqa: A002
+            pass
+
+    socketserver.TCPServer.allow_reuse_address = True
+    # threaded: one blocked request (e.g. an open folder-picker dialog) must not
+    # stall the dashboard or the heartbeat pings. Loopback only: nothing on the
+    # LAN may reach the config/scan endpoints
+    with http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler) as httpd:
+        print(f"dashboard: http://localhost:{port}/")
+        httpd.serve_forever()
+
+
+if __name__ == "__main__":
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "app"  # double-click = open the app
+    if cmd == "scan":
+        full_scan(fetch_paths=None)  # always fetch: local refs can be stale
+    elif cmd == "hook":
+        hook()
+    elif cmd == "worker":
+        worker()
+    elif cmd == "enrich":
+        # same cross-process exclusion as the worker and the HTTP trigger
+        if not _JOB_LOCK_CLI.acquire(blocking=False):
+            print("analysis already running (worker or server) — skipping")
+        else:
+            try:
+                enrich()
+            finally:
+                _JOB_LOCK_CLI.release()
+    elif cmd == "analyze":
+        if not _JOB_LOCK_CLI.acquire(blocking=False):
+            print("analysis already running (worker or server) — skipping")
+        else:
+            try:
+                analyze_branches(sys.argv[2] if len(sys.argv) > 2 else None)
+            finally:
+                _JOB_LOCK_CLI.release()
+    elif cmd == "app":
+        app(int(sys.argv[2]) if len(sys.argv) > 2 else 0)
+    elif cmd == "install-hooks":
+        install_hooks()
+    elif cmd == "config" and len(sys.argv) >= 4:
+        cfg = load_config()
+        key, val = sys.argv[2], sys.argv[3]
+        if key not in ("remote", "root", "agent", "api_url", "api_model"):
+            sys.exit("config key must be 'remote', 'root', 'agent', 'api_url' or 'api_model'")
+        if key.startswith("api_"):
+            set_api(cfg, **{key[4:]: val})
+        else:
+            cfg["remote_filter" if key == "remote" else key] = val
+        with open(CONFIG, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=1)
+        print(f"config {key} = {val}")
+    elif cmd == "serve":
+        serve(int(sys.argv[2]) if len(sys.argv) > 2 else 8420)

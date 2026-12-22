@@ -1,0 +1,10 @@
+# publish only what is listed: this folder also holds scan results, logs and settings
+*
+!.gitignore
+!LICENSE
+!README.md
+!tracker.py
+!app.js
+!app.css
+!index.html
+!test_hooks.py
