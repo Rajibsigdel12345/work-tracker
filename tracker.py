@@ -25,7 +25,7 @@ import json, os, re, shutil, subprocess, sys, time, glob, threading
 import encodings.idna, hashlib, http.server, shutil, socket, socketserver, traceback
 import urllib.error, urllib.parse, urllib.request, webbrowser
 
-VERSION = "1.2.0"  # bump, then publish a release tagged v<VERSION>
+VERSION = "1.3.0"  # bump, then publish a release tagged v<VERSION>
 REPO = "Rajibsigdel12345/work-tracker"
 
 FROZEN = getattr(sys, "frozen", False)  # built into an exe by PyInstaller

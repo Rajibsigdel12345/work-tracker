@@ -2,10 +2,18 @@ const $=s=>document.querySelector(s);
 let DATA=null, allExpanded=false, page="overview", wantBr=null;
 const BASES=new Set(["development","uat","production","main","master","develop","dev","staging"]);
 let BL="production"; // the base branch the repos are measured against (from the scan)
+// "Merged to <env>": pending work that already reached that environment branch
+function envFilter(){const m=$("#mergeSel").value;return (page==="branches"||page==="services")&&m.startsWith("on:")?m.slice(3):""}
+const onEnv=(i,env)=>!env||(i.on||[]).includes(env);
+function envOption(env){
+  const sel=$("#mergeSel");
+  if(!sel.querySelector('option[value="on:'+CSS.escape(env)+'"]'))sel.insertBefore(new Option("Merged to "+env,"on:"+env),sel.querySelector('option[value="merged"]'));
+}
 // repos as seen through the author picker: other people's commits are hidden everywhere
 function repoView(){
   const af=$("#authorSel").value,all=DATA.repos||[];
-  return !af?all:all.map(r=>({...r,items:r.items.filter(i=>i.author===af),merged_recent:(r.merged_recent||[]).filter(i=>!i.author||i.author===af)}));
+  const env=envFilter();
+  return !af&&!env?all:all.map(r=>({...r,items:r.items.filter(i=>(!af||i.author===af)&&onEnv(i,env)),merged_recent:(r.merged_recent||[]).filter(i=>!af||!i.author||i.author===af)}));
 }
 // ---- central UI state: one object, one storage key ("wt-state"), one load + one save path.
 // The old scattered keys (wt-ui/wt-open/wt-grp) are migrated once on first load.
@@ -25,6 +33,7 @@ function loadState(){
   openKeys=new Set((S.open||[]).filter(k=>typeof k==="string"&&(k.startsWith("branch:")||k.startsWith("service:"))));grpOpen=new Set(S.grp||[]);
   if(PAGES&&PAGES[S.page])page=S.page;
   allExpanded=!!S.x;$("#expandAll").setAttribute("aria-pressed",String(allExpanded));
+  if(S.m&&S.m.startsWith("on:"))envOption(S.m.slice(3)); // options come from the scan, not loaded yet
   if(S.m)$("#mergeSel").value=S.m;
   $("#q").value=S.q||"";
   $("#unmergedOnly").setAttribute("aria-pressed",S.u?"true":"false");
@@ -32,7 +41,8 @@ function loadState(){
 }
 function saveState(){
   S.page=page;S.x=allExpanded;
-  S.m=$("#mergeSel").value;S.q=$("#q").value;if($("#authorSel").options.length>1)S.a=$("#authorSel").value; // not before the first render filled itS.b=$("#brSel").value;
+  S.m=$("#mergeSel").value;S.q=$("#q").value;if($("#authorSel").options.length>1)S.a=$("#authorSel").value; // not before the first render filled it
+  S.b=$("#brSel").value;
   S.u=$("#unmergedOnly").getAttribute("aria-pressed")==="true";S.d=$("#dirtyOnly").getAttribute("aria-pressed")==="true";
   const rs=$("#repoSel");if(rs&&rs.options.length)S.selectedRepo=rs.value; // remember the open repo across reloads
   S.open=Array.from(openKeys).slice(-300);S.grp=Array.from(grpOpen).slice(-300);
@@ -68,10 +78,10 @@ function branchesOf(i){
   return out;
 }
 function branchAgg(af){
-  const map=new Map();
+  const map=new Map(),env=envFilter();
   for(const r of (DATA.repos||[])){
     for(const i of r.items){
-      if(af&&i.author!==af)continue;
+      if((af&&i.author!==af)||!onEnv(i,env))continue;
       for(const nb of branchesOf(i)){
           let e=map.get(nb);
         if(!e){e={name:nb,services:new Set(),count:0,last:"",subjects:[]};map.set(nb,e);}
@@ -94,7 +104,7 @@ function digestText(only){
   // first), matching the branch cards — so a service named in "Services:" always has commit rows.
   const perSvc=new Map();
   for(const r of repos)for(const i of r.items){
-    if(af&&i.author!==af)continue;
+    if((af&&i.author!==af)||!onEnv(i,envFilter()))continue;
     for(const k of branchesOf(i)){
       if(!perSvc.has(r.name))perSvc.set(r.name,new Map());
       const m=perSvc.get(r.name);
@@ -189,7 +199,9 @@ function render(){
   (DATA&&DATA.long_lived||[]).forEach(b=>BASES.add(b));
   if(!DATA)return;
   BL=DATA.base_label||"production";
-  $("#mergeSel").options[0].textContent="Pending "+BL;$("#mergeSel").options[1].textContent="Merged to "+BL;
+  for(const r of (DATA.repos||[]))for(const e of (r.envs||[]))envOption(e);
+  $("#mergeSel").querySelector('[value="pending"]').textContent="Pending "+BL;
+  $("#mergeSel").querySelector('[value="merged"]').textContent="Merged to "+BL;
   const all=DATA.repos||[];
   if(!all.length&&!window._firstRun){window._firstRun=1;setPage("settings");return;} // first run: ask for folders
   // author picker (like GitHub's): every author in the scan with a commit count;
@@ -241,7 +253,7 @@ function render(){
   if(wantBr&&allBr.indexOf(wantBr)>=0){bsel.value=wantBr;wantBr=null;}
   const bf=bsel.value;
   const mv=$("#mergeSel").value;
-  const showPending=mv!=="merged", showMerged=mv!=="pending";
+  const showPending=mv!=="merged", showMerged=mv==="merged"||mv==="all", env=envFilter();
   const q=$("#q").value.trim();
   const ql=q.toLowerCase();
   const unmergedOnly=$("#unmergedOnly").getAttribute("aria-pressed")==="true";
@@ -264,13 +276,13 @@ function render(){
     </div></details>`;
   }
   $("#branches").innerHTML=(showPending?branches.map(e=>branchCard(e,q)).join(""):"")+mergedBrHtml;
-  $("#brhead").textContent=mv==="merged"?"Merged to "+BL:(mv==="all"?"Branches (pending + merged)":`Branches pending ${BL} (${branches.length})`);
+  $("#brhead").textContent=mv==="merged"?"Merged to "+BL:(mv==="all"?"Branches (pending + merged)":env?"Merged to "+env+", not yet on "+BL+" ("+branches.length+")":`Branches pending ${BL} (${branches.length})`);
   const mergedText=r=>(r.name+" "+(r.merged_recent||[]).map(i=>i.subject+" "+i.date).join(" ")).toLowerCase();
   const lastOf=r=>mv==="merged"?((r.merged_recent||[])[0]||{}).date||"":(lastDate(r)||((r.merged_recent||[])[0]||{}).date||"");
   $("#list").innerHTML=repos
     .filter(r=>mv==="merged"
       ?(r.merged_recent||[]).length
-      :(!unmergedOnly||r.items.length))
+      :((!unmergedOnly&&!env)||r.items.length))
     .filter(r=>mv==="merged"?matches(mergedText(r),q):matches(repoText(r),q))
     .filter(r=>mv==="merged"?true:(!dirtyOnly||r.dirty))
     .filter(r=>mv==="merged"?true:(!af||r.items.some(i=>i.author===af)))
@@ -370,7 +382,7 @@ function card(r,q,showMerged,bf){
         ?`<div class="brsummary"><span class="ai">✦ AI</span>${esc(ps.summary)}${stalePs?' <span class="chip dirty">outdated</span>':""}</div>`
         :(canPair?`<button class="analyzeBtn pairBtn" data-repo="${esc(r.name)}" data-branch="${esc(k)}">▶ Analyze this branch in this service</button>`:"");
       const gok=grpOpen.has(r.name+"::"+k);
-      return `<div class="brgrp"><div class="brgroup tog" data-gk="${esc(r.name)}::${esc(k)}">${esc(k)}<span class="chip">${arr.length}</span> ${landed(arr.map(i=>[i,r.envs]))}<span class="twist">${gok?"▾":"▸"}</span></div>${
+      return `<div class="brgrp"><div class="brgroup tog" data-gk="${esc(r.name)}::${esc(k)}">${esc(k)}<span class="chip">${arr.length}</span> ${landed((DATA.repos.find(x=>x.name===r.name)||r).items.filter(i=>(!$("#authorSel").value||i.author===$("#authorSel").value)&&(branchesOf(i)[0]||"mixed / other branches")===k).map(i=>[i,r.envs]))}<span class="twist">${gok?"▾":"▸"}</span></div>${
         head}<div class="grpbody"${gok?"":" hidden"}><div class="grouprows">${
         arr.map((i,idx)=>row(i,idx>=FOLD)).join("")}</div>${
         arr.length>FOLD?`<button class="moreBtn" data-left="${arr.length-FOLD}" data-step="${FOLD}">Load more (+${Math.min(arr.length-FOLD,FOLD)})</button>`:""}</div></div>`;
@@ -426,7 +438,7 @@ $("#tiles").addEventListener("click",e=>{
   if(a==="clear"){clearFilters();return;}
   if(a==="merged")$("#mergeSel").value="merged";
   else{
-    if($("#mergeSel").value==="merged")$("#mergeSel").value="pending";
+    if(/^(merged|on:)/.test($("#mergeSel").value))$("#mergeSel").value="pending";
     $("#unmergedOnly").setAttribute("aria-pressed","true");
     if(a==="dirty")$("#dirtyOnly").setAttribute("aria-pressed","true");
   }
@@ -435,7 +447,7 @@ $("#tiles").addEventListener("click",e=>{
 $("#attn").addEventListener("click",e=>{
   const c=e.target.closest("[data-attn]");if(!c)return;
   if(c.dataset.attn==="dirty"){
-    if($("#mergeSel").value==="merged")$("#mergeSel").value="pending";
+    if(/^(merged|on:)/.test($("#mergeSel").value))$("#mergeSel").value="pending";
     $("#dirtyOnly").setAttribute("aria-pressed","true");render();
   }
 });
@@ -467,7 +479,7 @@ async function post(url,body){
 function cfgMsg(t){$("#cfgMsg").textContent=t}
 function pageJump(e){
   // jumps override leftover filter state so the target is actually visible
-  if($("#mergeSel").value==="merged")$("#mergeSel").value="all";
+  if(/^(merged|on:)/.test($("#mergeSel").value))$("#mergeSel").value="all";
   const b=e.target.closest("[data-br]");
   if(b){wantBr=b.dataset.br;setPage("branches");return;}
   const s=e.target.closest("[data-svc]");
