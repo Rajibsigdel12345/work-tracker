@@ -411,7 +411,7 @@ function setPage(p){
   if(p==="history")renderHistory(); // data-independent; activity/insights/repo re-render via render()
   render();
 }
-document.querySelectorAll(".nav").forEach(b=>b.addEventListener("click",()=>setPage(b.dataset.page)));
+document.querySelectorAll(".nav[data-page]").forEach(b=>b.addEventListener("click",()=>setPage(b.dataset.page)));
 $("#copyBtn").addEventListener("click",()=>{if(DATA)copyText(digestText(null),$("#copyBtn"));});
 let qT=0;$("#q").addEventListener("input",()=>{clearTimeout(qT);qT=setTimeout(render,150)});
 function clearFilters(){
@@ -793,19 +793,24 @@ async function load(){
 function noData(){$("#meta").textContent="No scan data yet — open Settings, choose a root folder, then press Save settings."}
 load();
 if(location.protocol!=="file:"){
-  // version in the sidebar; offer the newer release if there is one
-  fetch("/api/update",{cache:"no-store"}).then(r=>r.json()).then(u=>{
-    $("#ver").textContent="· v"+u.current;
-    if(!u.newer)return;
-    const b=$("#updBtn");b.hidden=false;b.textContent="Update to "+u.latest;
-    b.onclick=async()=>{
-      if(!u.can_install){window.open(u.page);return;}
-      b.disabled=true;b.textContent="Downloading…";
-      // not post(): its 10s limit is too short for an exe download
-      const r=await fetch("/api/update",{method:"POST",headers:{"X-Wt-Token":(document.querySelector('meta[name="wt-token"]')||{}).content||""},body:"{}"}).then(x=>x.json()).catch(()=>({}));
-      b.disabled=!!r.ok;b.textContent=r.ok?"Close Work Tracker to finish":"Update failed — retry";b.title=r.error||"";
-    };
-  }).catch(()=>{});
+  // version in the sidebar; one button that checks, then offers the newer release
+  const ub=$("#updBtn");let upd={};
+  const checkUpdate=async manual=>{
+    if(manual){ub.disabled=true;ub.textContent="Checking…";}
+    upd=await fetch("/api/update"+(manual?"?manual=1":""),{cache:"no-store"}).then(r=>r.json()).catch(()=>({}));
+    if(upd.current)$("#ver").textContent="· v"+upd.current;
+    ub.disabled=false;
+    ub.textContent=upd.newer?"Update to "+upd.latest:!manual?"Check for updates":upd.latest?"Up to date ✓":"Check failed — retry";
+  };
+  ub.onclick=async()=>{
+    if(!upd.newer)return checkUpdate(true);
+    if(!upd.can_install){window.open(upd.page);return;}
+    ub.disabled=true;ub.textContent="Downloading…";
+    // not post(): its 10s limit is too short for an exe download
+    const r=await fetch("/api/update",{method:"POST",headers:{"X-Wt-Token":(document.querySelector('meta[name="wt-token"]')||{}).content||""},body:"{}"}).then(x=>x.json()).catch(()=>({}));
+    ub.disabled=!!r.ok;ub.textContent=r.ok?"Close Work Tracker to finish":"Update failed — retry";ub.title=r.error||"";
+  };
+  checkUpdate();
   // heartbeat: while this tab pings, the server stays up; after the tab closes
   // the pings stop and the server exits by itself (~90s). No bye-on-close:
   // pagehide fires on reload too, which would kill the server mid-refresh.
