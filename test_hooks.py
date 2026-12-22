@@ -125,4 +125,20 @@ names = subprocess.run([sys.executable, "-c", "import sys; sys.argv += ['--data'
                         os.path.join(tmp, "custom")], capture_output=True, text=True, check=True,
                        cwd=os.path.dirname(os.path.abspath(__file__))).stdout
 assert "'qa'" in names and "'release'" in names, names
+
+# self-update: a bad checksum is refused; a good one is swapped in only on apply
+import hashlib, pathlib
+exe, new = pathlib.Path(tmp, "WorkTracker.exe"), pathlib.Path(tmp, "release.bin")
+exe.write_bytes(b"old"); new.write_bytes(b"new")
+u = {"newer": True, "can_install": True, "asset": {"browser_download_url": new.as_uri(), "digest": "sha256:bad"}}
+t.check_update, sys.executable = lambda: u, str(exe)
+try:
+    t.download_update()
+    raise AssertionError("bad checksum accepted")
+except ValueError:
+    pass
+u["asset"]["digest"] = "sha256:" + hashlib.sha256(b"new").hexdigest()
+assert t.download_update() and exe.read_bytes() == b"old"
+t.apply_update()
+assert exe.read_bytes() == b"new" and t._ver("v1.10.0") > t._ver("1.9.9")
 print("OK")

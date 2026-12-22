@@ -793,6 +793,19 @@ async function load(){
 function noData(){$("#meta").textContent="No scan data yet — open Settings, choose a root folder, then press Save settings."}
 load();
 if(location.protocol!=="file:"){
+  // version in the sidebar; offer the newer release if there is one
+  fetch("/api/update",{cache:"no-store"}).then(r=>r.json()).then(u=>{
+    $("#ver").textContent="· v"+u.current;
+    if(!u.newer)return;
+    const b=$("#updBtn");b.hidden=false;b.textContent="Update to "+u.latest;
+    b.onclick=async()=>{
+      if(!u.can_install){window.open(u.page);return;}
+      b.disabled=true;b.textContent="Downloading…";
+      // not post(): its 10s limit is too short for an exe download
+      const r=await fetch("/api/update",{method:"POST",headers:{"X-Wt-Token":(document.querySelector('meta[name="wt-token"]')||{}).content||""},body:"{}"}).then(x=>x.json()).catch(()=>({}));
+      b.disabled=!!r.ok;b.textContent=r.ok?"Close Work Tracker to finish":"Update failed — retry";b.title=r.error||"";
+    };
+  }).catch(()=>{});
   // heartbeat: while this tab pings, the server stays up; after the tab closes
   // the pings stop and the server exits by itself (~90s). No bye-on-close:
   // pagehide fires on reload too, which would kill the server mid-refresh.

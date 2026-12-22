@@ -20,6 +20,13 @@ Commands:
   serve [port]          serve dashboard locally
 """
 import json, os, re, shutil, subprocess, sys, time, glob, threading
+# loaded up front: a onefile exe reads modules from its own file, so one still
+# running after an update swapped that file must not import anything later
+import encodings.idna, hashlib, http.server, shutil, socket, socketserver, traceback
+import urllib.error, urllib.parse, urllib.request, webbrowser
+
+VERSION = "1.0.0"  # bump, then publish a release tagged v<VERSION>
+REPO = "Rajibsigdel12345/work-tracker"
 
 FROZEN = getattr(sys, "frozen", False)  # built into an exe by PyInstaller
 # HERE = writable data folder (config, scan results, locks). Script run: beside the
@@ -1596,6 +1603,61 @@ def _free_port():
         return s.getsockname()[1]
 
 
+# ---- self-update from GitHub releases ----
+
+_update_ready = False  # set once a verified download waits beside the exe
+
+
+def _ver(tag):
+    return tuple(int(x) for x in re.findall(r"\d+", tag or ""))
+
+
+def check_update():
+    """Latest release vs VERSION. Only the Windows exe can replace itself."""
+    import urllib.request
+    url = f"https://api.github.com/repos/{REPO}/releases/latest"
+    with urllib.request.urlopen(url, timeout=10) as r:
+        rel = json.load(r)
+    asset = next((a for a in rel.get("assets") or [] if a.get("name") == "WorkTracker.exe"), None)
+    return {"current": VERSION, "latest": rel.get("tag_name"), "page": rel.get("html_url"),
+            "newer": _ver(rel.get("tag_name")) > _ver(VERSION), "asset": asset,
+            "can_install": bool(os.name == "nt" and getattr(sys, "frozen", False)
+                                and asset and asset.get("digest"))}
+
+
+def download_update():
+    """Fetch the new exe next to this one; apply_update() swaps it in on exit."""
+    global _update_ready
+    import hashlib, urllib.request
+    u = check_update()
+    if not (u["newer"] and u["can_install"]):
+        return False
+    with urllib.request.urlopen(u["asset"]["browser_download_url"], timeout=300) as r:
+        data = r.read()
+    if "sha256:" + hashlib.sha256(data).hexdigest() != u["asset"]["digest"]:
+        raise ValueError("download does not match the release checksum")
+    with open(sys.executable + ".new", "wb") as f:
+        f.write(data)
+    _update_ready = True
+    return True
+
+
+def apply_update():
+    """Call just before exiting. Not earlier: a onefile exe keeps reading its own
+    file while it runs. Windows allows renaming a running exe, not overwriting it."""
+    if not _update_ready:
+        return
+    old = sys.executable + ".old"
+    try:
+        os.replace(sys.executable, old)
+        try:
+            os.replace(sys.executable + ".new", sys.executable)
+        except OSError:
+            os.replace(old, sys.executable)
+    except OSError as e:  # e.g. an earlier .old is still running: offer it again next time
+        print(f"update not applied: {e}", flush=True)
+
+
 def _need_git():
     import shutil
     if shutil.which("git"):
@@ -1614,6 +1676,11 @@ def app(port=0):
     Closing the window ends the program (the server dies with it). Always its own
     server on a free port (port=0), so a stale server on 8420 is never reused."""
     _need_git()
+    if getattr(sys, "frozen", False):
+        try:
+            os.remove(sys.executable + ".old")  # left by the previous update
+        except OSError:
+            pass
     port = port or _free_port()
     if current_workspace():  # remembered: the next plain launch reopens it
         try:
@@ -1652,6 +1719,7 @@ def app(port=0):
         if time.time() - t0 > 5:  # a quick return = Edge handed the window to a running instance
             while _analyze_running:  # let a running analysis finish and save
                 time.sleep(2)
+            apply_update()
             os._exit(0)
         while True:  # keep serving that window; the heartbeat watchdog ends us when it closes
             time.sleep(3600)
@@ -1675,6 +1743,7 @@ def serve(port=8420):
             time.sleep(10)
             if time.time() - _last_alive > 90 and not _analyze_running:
                 print("dashboard closed — exiting", flush=True)
+                apply_update()
                 os._exit(0)
 
     threading.Thread(target=watchdog, daemon=True).start()
@@ -1741,6 +1810,15 @@ def serve(port=8420):
                 except Exception:
                     hist = []
                 self._reply(200, {"scans": hist if isinstance(hist, list) else []})
+            elif self.path.startswith("/api/update"):
+                try:
+                    if os.environ.get("WORK_TRACKER_NO_UPDATE_CHECK"):
+                        raise OSError("disabled")
+                    u = check_update()
+                    u.pop("asset")
+                except (OSError, ValueError):  # offline, rate limited, no release yet
+                    u = {"current": VERSION}
+                self._reply(200, u)
             elif self.path.startswith("/api/meta"):
                 # lets the open page notice hook-driven data updates fast.
                 # key stays "mtime" (string) so the dashboard needs no change;
@@ -1805,6 +1883,12 @@ def serve(port=8420):
                 elif self.path == "/api/workspace":
                     ok, made, err = open_workspace(body.get("name", ""))
                     self._reply(200 if ok else 400, {"ok": ok, "shortcut": made, "error": err})
+                elif self.path == "/api/update":
+                    try:
+                        ok = download_update()
+                        self._reply(200, {"ok": ok, "error": "" if ok else "nothing to install"})
+                    except (OSError, ValueError) as e:
+                        self._reply(200, {"ok": False, "error": str(e)})
                 elif self.path == "/api/test-agent":
                     ok, text = test_agent(load_config())
                     self._reply(200, {"ok": ok, ("reply" if ok else "error"): text})

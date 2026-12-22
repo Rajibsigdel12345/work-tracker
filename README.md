@@ -13,6 +13,8 @@ It is one Python file plus a small web page, using only the standard library.
 
 ## Start
 
+On Windows you can skip Python: download `WorkTracker.exe` from the [latest release](https://github.com/Rajibsigdel12345/work-tracker/releases/latest) and run it.
+
 ```sh
 git clone https://github.com/Rajibsigdel12345/work-tracker.git
 cd work-tracker
@@ -91,6 +93,12 @@ pyinstaller --onefile --noconsole --name WorkTracker --add-data "index.html;." -
 ```
 
 The result is `dist\WorkTracker.exe`. It is not code-signed, so Windows may warn on first run.
+
+## Updates
+
+Ready-built Windows exes are on the [releases page](https://github.com/Rajibsigdel12345/work-tracker/releases). When a newer release exists, the sidebar shows **Update to vX**. Clicking it downloads the exe, checks its SHA-256 against the release and swaps it in when you close the app. From source, use `git pull`.
+
+The check is one request to `api.github.com` when the dashboard opens and sends no data about your repos. Set `WORK_TRACKER_NO_UPDATE_CHECK=1` to turn it off.
 
 **Linux** (running from source is tested; this build is not)
 
