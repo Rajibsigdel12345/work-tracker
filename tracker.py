@@ -25,7 +25,7 @@ import json, os, re, shutil, subprocess, sys, time, glob, threading
 import encodings.idna, hashlib, http.server, shutil, socket, socketserver, traceback
 import urllib.error, urllib.parse, urllib.request, webbrowser
 
-VERSION = "1.1.1"  # bump, then publish a release tagged v<VERSION>
+VERSION = "1.2.0"  # bump, then publish a release tagged v<VERSION>
 REPO = "Rajibsigdel12345/work-tracker"
 
 FROZEN = getattr(sys, "frozen", False)  # built into an exe by PyInstaller
@@ -1481,6 +1481,7 @@ def install_hooks():
 
 
 _analyze_running = False
+_analyze_body = {}  # the running job's request, to resume it after a restart
 PROGRESS = os.path.join(HERE, "analyze_progress.json")
 
 
@@ -1542,8 +1543,8 @@ def _analyze_job(body, lock):
     requests both report started:true — one would then silently no-op.
     (Each instance tracks held/token itself, so the SAME instance must
     release what it acquired.)"""
-    global _analyze_running
-    _analyze_running = True
+    global _analyze_running, _analyze_body
+    _analyze_running, _analyze_body = True, body
     try:
         branch = body.get("branch")
         if not branch:  # full run: rescan + commit summaries + branch summaries
@@ -1645,17 +1646,53 @@ def download_update():
 def apply_update():
     """Call just before exiting. Not earlier: a onefile exe keeps reading its own
     file while it runs. Windows allows renaming a running exe, not overwriting it."""
+    global _update_ready
     if not _update_ready:
-        return
+        return False
     old = sys.executable + ".old"
     try:
         os.replace(sys.executable, old)
         try:
             os.replace(sys.executable + ".new", sys.executable)
+            _update_ready = False
+            return True
         except OSError:
             os.replace(old, sys.executable)
     except OSError as e:  # e.g. an earlier .old is still running: offer it again next time
         print(f"update not applied: {e}", flush=True)
+    return False
+
+
+def restart_app(port):
+    """Swap in the downloaded exe and hand the open window to it: the new process
+    serves on the same port, so the page only has to reload."""
+    if not apply_update():
+        return False
+    if _analyze_running:  # it dies with this process: the new one starts it again
+        with open(_resume_path(), "w", encoding="utf-8") as f:
+            json.dump(_analyze_body, f)
+    env = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1", WT_RESTART_PORT=str(port))
+    subprocess.Popen(self_cmd("app"), env=env)
+    threading.Timer(0.5, os._exit, [0]).start()  # after the reply has gone out
+    return True
+
+
+def _resume_path():
+    return os.path.join(HERE, "resume.json")
+
+
+def _resume_analysis():
+    """Run again the analysis that a restart interrupted. Finished summaries are
+    saved as they land, so only the unfinished ones are redone."""
+    try:
+        with open(_resume_path(), encoding="utf-8") as f:
+            body = json.load(f)
+        os.remove(_resume_path())
+    except (OSError, ValueError):
+        return
+    lock = _FileLock(_ANALYZE_LOCK_PATH)
+    if isinstance(body, dict) and lock.acquire(blocking=False):
+        threading.Thread(target=_analyze_job, args=(body, lock), daemon=True).start()
 
 
 def _need_git():
@@ -1686,6 +1723,14 @@ def _log_exit(why):
         pass
 
 
+def _quit():
+    while _analyze_running:  # let a running analysis finish and save
+        time.sleep(2)
+    _log_exit("window closed")
+    apply_update()
+    os._exit(0)
+
+
 def app(port=0):
     """The one-click entry point: dashboard server + its own window in ONE process.
     Closing the window ends the program (the server dies with it). Always its own
@@ -1696,7 +1741,12 @@ def app(port=0):
             os.remove(sys.executable + ".old")  # left by the previous update
         except OSError:
             pass
-    port = port or _free_port()
+    restart_port = int(os.environ.pop("WT_RESTART_PORT", "") or 0)
+    port = restart_port or port or _free_port()
+    for _ in range(40 if restart_port else 0):  # until the old server lets go
+        if not _up(port):
+            break
+        time.sleep(0.25)
     if current_workspace():  # remembered: the next plain launch reopens it
         try:
             with open(_LAST_WS, "w", encoding="utf-8") as f:
@@ -1712,6 +1762,7 @@ def app(port=0):
             if _up(port):
                 break
             time.sleep(0.25)
+        _resume_analysis()
         # fresh data on open: rescan if the last scan is older than 10 min
         try:
             stale = time.time() - os.path.getmtime(STATUS) > 600
@@ -1721,6 +1772,10 @@ def app(port=0):
         if stale and lock.acquire(blocking=False):
             threading.Thread(target=_analyze_job, args=({}, lock), daemon=True).start()
     url = f"http://127.0.0.1:{port}/"
+    if restart_port:  # the window from before the update is still open
+        while _window_open():
+            time.sleep(2)
+        _quit()
     exe = _browser()
     if exe:
         # own profile dir => a separate browser process that lives exactly as long
@@ -1737,11 +1792,7 @@ def app(port=0):
         while _window_open():
             time.sleep(2)
         if os.name == "nt" or time.time() - t0 > 8:  # elsewhere a quick return = handed off
-            while _analyze_running:  # let a running analysis finish and save
-                time.sleep(2)
-            _log_exit("window closed")
-            apply_update()
-            os._exit(0)
+            _quit()
         while True:  # keep serving that window; the heartbeat watchdog ends us when it closes
             time.sleep(3600)
     import webbrowser
@@ -1911,6 +1962,9 @@ def serve(port=8420):
                         self._reply(200, {"ok": ok, "error": "" if ok else "nothing to install"})
                     except (OSError, ValueError) as e:
                         self._reply(200, {"ok": False, "error": str(e)})
+                elif self.path == "/api/restart":
+                    ok = restart_app(self.server.server_address[1])
+                    self._reply(200, {"ok": ok})
                 elif self.path == "/api/test-agent":
                     ok, text = test_agent(load_config())
                     self._reply(200, {"ok": ok, ("reply" if ok else "error"): text})

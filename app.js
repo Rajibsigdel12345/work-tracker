@@ -794,7 +794,7 @@ function noData(){$("#meta").textContent="No scan data yet — open Settings, ch
 load();
 if(location.protocol!=="file:"){
   // version in the sidebar; one button that checks, then offers the newer release
-  const ub=$("#updBtn");let upd={};
+  const ub=$("#updBtn");let upd={},ready=false;
   const checkUpdate=async manual=>{
     if(manual){ub.disabled=true;ub.textContent="Checking…";}
     upd=await fetch("/api/update"+(manual?"?manual=1":""),{cache:"no-store"}).then(r=>r.json()).catch(()=>({}));
@@ -802,13 +802,24 @@ if(location.protocol!=="file:"){
     ub.disabled=false;
     ub.textContent=upd.newer?"Update to "+upd.latest:!manual?"Check for updates":upd.latest?"Up to date ✓":"Check failed — retry";
   };
+  const restart=async()=>{
+    ub.disabled=true;ub.textContent="Restarting…";
+    const r=await post("/api/restart",{});
+    if(!r.ok){ub.textContent="Close and reopen to finish";return;}
+    for(let i=0;i<60;i++){ // the new version takes over this port, then reload
+      await new Promise(done=>setTimeout(done,1000));
+      if(i&&await fetch("/api/meta",{cache:"no-store"}).then(x=>x.ok).catch(()=>false))return location.reload();
+    }
+    ub.textContent="Close and reopen Work Tracker";
+  };
   ub.onclick=async()=>{
+    if(ready)return restart();
     if(!upd.newer)return checkUpdate(true);
     if(!upd.can_install){window.open(upd.page);return;}
     ub.disabled=true;ub.textContent="Downloading…";
     // not post(): its 10s limit is too short for an exe download
     const r=await fetch("/api/update",{method:"POST",headers:{"X-Wt-Token":(document.querySelector('meta[name="wt-token"]')||{}).content||""},body:"{}"}).then(x=>x.json()).catch(()=>({}));
-    ub.disabled=!!r.ok;ub.textContent=r.ok?"Close Work Tracker to finish":"Update failed — retry";ub.title=r.error||"";
+    ready=!!r.ok;ub.disabled=false;ub.textContent=ready?"Restart now":"Update failed — retry";ub.title=ready?"Restarts into "+upd.latest+" in this window. Closing the app applies it too.":r.error||"";
   };
   checkUpdate();
   // heartbeat: while this tab pings, the server stays up; after the tab closes

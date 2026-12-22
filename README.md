@@ -96,7 +96,7 @@ The result is `dist\WorkTracker.exe`. It is not code-signed, so Windows may warn
 
 ## Updates
 
-Ready-built Windows exes are on the [releases page](https://github.com/Rajibsigdel12345/work-tracker/releases). When a newer release exists, the sidebar shows **Update to vX**; **Check for updates** there checks on demand. Clicking it downloads the exe, checks its SHA-256 against the release and swaps it in when you close the app. From source, use `git pull`.
+Ready-built Windows exes are on the [releases page](https://github.com/Rajibsigdel12345/work-tracker/releases). When a newer release exists, the sidebar shows **Update to vX**; **Check for updates** there checks on demand. Clicking it downloads the exe, checks its SHA-256 against the release and then offers **Restart now**: the new version takes over the same window and re-runs any analysis the restart interrupted. Closing the app applies the update too. From source, use `git pull`.
 
 The check is one request to `api.github.com` when the dashboard opens and sends no data about your repos. Set `WORK_TRACKER_NO_UPDATE_CHECK=1` to turn off the automatic check.
 
