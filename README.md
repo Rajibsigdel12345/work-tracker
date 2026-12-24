@@ -33,7 +33,7 @@ A window opens. Go to **Settings**:
 
 Pick one under **AI summaries** in Settings. With `none` you see commit subjects only.
 
-> **Privacy:** commit subjects and dates, branch and repo names, and earlier summaries are sent to whichever provider you choose.
+> **Privacy:** commit subjects and dates, branch and repo names, and earlier summaries are sent to whichever provider you choose. Code is sent only if you turn on conflict resolution (see [Merging](#merging)).
 
 ### Any OpenAI-compatible HTTP API
 
@@ -61,6 +61,20 @@ Claude Code (`claude`), Codex (`codex`), Gemini CLI (`gemini`) and Qwen Code (`q
 The prompt is piped to the command (`"stdin": true`) or replaces `{prompt}` in `argv`. The reply is read from its output.
 
 To use other environment branches, set `"env_branches": "staging,qa"` in the workspace's `config.json`. To keep other long-lived branches out of the branch lists, set `"ignore_branches": "release,hotfix"`. Reopen the app after editing either.
+
+## Merging
+
+Each branch shows chips such as `uat 8/9` or `not on development`. Click one to merge that branch there, one service at a time. The merge uses what is pushed to `origin` and happens in a temporary worktree, so your own checkout and local branches are never touched. The result is pushed to `origin` (never forced), and is reported as pushed only after the remote branch is seen to contain it.
+
+- Only feature branches can be merged, and only into your environment branches or the base branch. Long-lived branches are never merged into each other.
+- **Conflicts** are shown like in VS Code: accept current, incoming or both, or type the result. **Open in editor** opens the file in VS Code (or a plain text editor); save it, then press **Resolve from editor**.
+- **Let the chosen AI resolve merge conflicts** (Settings, off by default) fills in a proposal for each conflict. A command-line tool edits the conflicted files itself in the temporary worktree and can read the rest of that checkout. An HTTP API gets only the conflicting block, the ancestor version, about 30 lines around it and recent commit subjects; files that look like secrets (`.env`, keys, names with "secret" or "credential") are left to you.
+- **Ask me before pushing a merge**: *Always* (default), *Only if there were conflicts*, or *Only if a resolution looks doubtful*. Doubtful means the AI is unsure, left out a changed line, wrote a line found in neither branch, or produced Python or JSON that does not parse. Those, and merges into the base branch, always ask.
+- Resolutions you approve are remembered in `merge_resolutions.json` in the data folder and offered again when the same conflict appears on the next branch.
+
+Deleted, renamed and binary conflicts need a manual merge. No tests are run: a merge without conflicts can still break the code.
+
+A custom agent that can edit files needs an `"edit_argv"` command line, unless its `argv` follows the Claude Code or Codex pattern.
 
 ## Commands
 

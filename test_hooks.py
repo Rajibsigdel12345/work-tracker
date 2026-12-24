@@ -135,6 +135,168 @@ t.git = slow
 assert "scan_key" not in t.scan_repo(info)  # a fallback result is never cached
 t.git = real_git
 
+# merging: git merges in a throwaway worktree, the AI only fills in conflict blocks
+import re, time
+origin, m = os.path.join(tmp, "origin.git"), os.path.join(tmp, "m")
+def g(*a):
+    return subprocess.run(["git", "-C", m, *a], check=True, capture_output=True, text=True).stdout.strip()
+def put(name, text, msg):
+    with open(os.path.join(m, name), "w", newline="") as f:
+        f.write(text)
+    g("add", "-A"); g("commit", "-qm", msg)
+subprocess.run(["git", "init", "-q", "--bare", "-b", "production", origin], check=True)
+subprocess.run(["git", "init", "-q", "-b", "production", m], check=True)
+for k, v in (("user.name", "t"), ("user.email", "t@t"), ("core.autocrlf", "false")):
+    g("config", k, v)
+g("remote", "add", "origin", origin)
+put("a.py", "import os\r\n# =======\r\n", "base")
+put("gone.txt", "x\n", "more")
+g("branch", "development"); g("branch", "uat")
+g("checkout", "-qb", "feat"); put("a.py", "import os\r\nimport json\r\n# =======\r\n", "add json")
+g("checkout", "-qb", "clean", "production"); put("new.txt", "n\n", "new file")
+g("checkout", "-qb", "deleter", "production"); g("rm", "-q", "gone.txt"); g("commit", "-qm", "del")
+for b in ("development", "uat"):
+    g("checkout", "-q", b); put("a.py", "import os\r\nimport re\r\n# =======\r\n", "add re")
+    put("gone.txt", "changed\n", "edit")
+g("push", "-q", "origin", "--all")
+g("checkout", "-q", "production")
+with open(t.STATUS, "w") as f:
+    json.dump({"repos": [{"name": "m", "path": m}]}, f)
+mcfg = {"source": "remote", "base_branch": "auto", "env_branches": "development,uat", "agent": "api",
+        "merge_ai": True, "merge_review": "always"}
+t.load_config = lambda: dict(mcfg)
+real_queue, t._queue = t._queue, lambda *a: None
+prompts, answer, sure = [], ["import re\nimport json\n"], ["yes"]
+def fake_api(cfg, prompt, timeout=0):
+    prompts.append(prompt)
+    tok = re.search(r"(@@\w{8})BEGIN", prompt).group(1)
+    return f"SURE: {sure[0]}\nWHY: keeps both imports\n{tok}BEGIN\n{answer[0]}{tok}END"
+real_api, t.call_api = t.call_api, fake_api
+def settle():
+    for _ in range(600):
+        if t.MERGE["state"] not in ("working", "pushing"):
+            return t.public_merge()
+        time.sleep(0.1)
+    raise AssertionError("merge hung")
+def merge(source, target):
+    err = t.start_merge({"repo": "m", "source": source, "target": target})
+    assert not err, err
+    return settle()
+def remote(ref):
+    return subprocess.run(["git", "-C", origin, "rev-parse", ref], check=True, capture_output=True, text=True).stdout.strip()
+def approve(j, texts):
+    return t.approve_merge({"id": j["id"], "texts": texts})
+
+# long-lived branches never merge into each other, and only known targets are accepted
+assert "long-lived" in t.start_merge({"repo": "m", "source": "development", "target": "uat"})
+assert "long-lived" in t.start_merge({"repo": "m", "source": "uat", "target": "production"})
+assert "not one of" in t.start_merge({"repo": "m", "source": "feat", "target": "clean"})
+
+# review: nothing is pushed until approval, and approval pushes the reviewed text
+before = remote("development")
+j = merge("feat", "development")
+assert j["state"] == "review" and remote("development") == before, j
+h = j["files"][0]["hunks"][0]
+assert (h["ours"], h["theirs"], h["by"], h["warnings"]) == ("import re\n", "import json\n", "ai", []), h
+assert "another merge" in t.start_merge({"repo": "m", "source": "feat", "target": "uat"})
+assert "unresolved" in approve(j, [[None]]) and "markers" in approve(j, [["<<<<<<< x\n"]])
+assert "does not parse" in approve(j, [["import (\n"]]) and approve({"id": "x"}, [["a"]])
+assert not approve(j, [["import json\nimport re"]])
+j = settle()
+assert j["state"] == "done", j
+shown = subprocess.run(["git", "-C", origin, "show", "development:a.py"], capture_output=True).stdout
+assert shown == b"import os\r\nimport json\r\nimport re\r\n# =======\r\n", shown
+assert remote("development^1") == before and remote("development^2") == remote("feat")
+assert not os.path.exists(t._MERGE_WT) and g("status", "--porcelain") == "" and g("branch", "--show-current") == "production"
+
+# the same conflict on the next environment reuses the approved text; "risky" lets it through
+mcfg["merge_review"] = "risky"; n = len(prompts)
+j = merge("feat", "uat")
+assert j["state"] == "done" and len(prompts) == n and j["files"][0]["hunks"][0]["by"] == "saved", j
+assert "already in" in merge("feat", "uat")["error"]
+
+# the base branch always asks, even for a clean merge; cancelling pushes nothing
+before = remote("production")
+j = merge("clean", "production")
+assert j["state"] == "review" and not j["files"] and "new.txt" in j["stat"], j
+t.cancel_merge()
+assert t.MERGE["state"] == "failed" and remote("production") == before and not os.path.exists(t._MERGE_WT)
+
+# delete/modify is left to a person
+assert "gone.txt" in merge("deleter", "uat")["error"]
+
+# "risky" still stops for a dropped change, an unusable answer, or AI switched off
+def fresh():
+    if os.path.exists(t._RESOLUTIONS):
+        os.remove(t._RESOLUTIONS)
+    subprocess.run(["git", "-C", origin, "update-ref", "refs/heads/uat", g("rev-parse", "uat")], check=True)
+for ans, ai in (("import re\n", True), ("<<<<<<< x\n", True), ("import re\nimport json\n", False)):
+    fresh(); answer[0], mcfg["merge_ai"] = ans, ai
+    j = merge("feat", "uat"); h = j["files"][0]["hunks"][0]
+    assert j["state"] == "review" and (h["warnings"] or h["text"] is None), (ans, ai, j)
+    t.cancel_merge()
+
+# unsure with no text means undecided, not "delete both sides"
+fresh(); mcfg["merge_ai"], answer[0], sure[0] = True, "", "no"
+assert merge("feat", "uat")["files"][0]["hunks"][0]["text"] is None
+t.cancel_merge(); answer[0], sure[0] = "import re\nimport json\n", "yes"
+
+# the code editor: unresolved blocks get standard markers, and only a finished file is taken back
+fresh(); mcfg.update(merge_ai=False)
+opened = []
+t._open_editor = opened.append
+j = merge("feat", "uat"); ref = {"id": j["id"], "file": 0, "texts": [[None]]}
+assert j["files"][0]["hunks"][0]["line"] == 2 and j["files"][0]["hunks"][0]["before"] == "import os", j
+assert not t.edit_merge(ref, False)
+s = open(opened[0], newline="").read()
+assert s == "import os\r\n<<<<<<< uat (current)\r\nimport re\r\n=======\r\nimport json\r\n>>>>>>> feat (incoming)\r\n# =======\r\n", s
+assert "markers" in t.edit_merge(ref, True) and "match" in t.edit_merge(dict(ref, file=5), True)
+with open(opened[0], "w", newline="", encoding="utf-8") as f:  # a BOM and no last newline, as some tools save
+    f.write(chr(0xFEFF) + "import os\r\nimport json, re\r\n# =======")
+assert not t.edit_merge(ref, True)
+h = t.public_merge()["files"][0]["hunks"][0]
+assert (h["text"], h["by"]) == ("import json, re\n", "you"), h
+t.cancel_merge()
+
+# someone pushed during the review: refused, never forced over
+fresh(); mcfg.update(merge_ai=True, merge_review="always")
+j = merge("feat", "uat")
+other = remote("development")
+subprocess.run(["git", "-C", origin, "update-ref", "refs/heads/uat", other], check=True)
+assert not approve(j, [["import re\nimport json\n"]])
+assert settle()["state"] == "failed" and remote("uat") == other
+
+# a CLI agent edits the files itself; edits outside the conflict or in other files are shown, not hidden
+cli = os.path.join(tmp, "cli.py")
+with open(cli, "w") as f:
+    f.write('''import re, sys
+sys.stdin.read()
+s = open("a.py", newline="").read()
+s = re.sub(r"(?ms)^<{37}.*?^>{37}[^\\n]*\\n", "import re\\r\\nimport json\\r\\n", s)
+if sys.argv[1] == "wild":
+    s += "extra = 1\\r\\n"; open("gone.txt", "w").write("oops")
+open("a.py", "w", newline="").write(s)
+print("DONE")
+''')
+for how in ("tidy", "wild"):
+    fresh()
+    mcfg.update(agent="fake", custom_agents={"fake": {"argv": ["x"], "edit_argv": [sys.executable, cli, how], "stdin": True}})
+    j = merge("feat", "uat"); h = j["files"][0]["hunks"][0]
+    assert j["state"] == "review" and h["by"] == "ai", j
+    if how == "tidy":
+        assert h["text"] == "import re\nimport json\n" and h["sure"] and not h["warnings"] and "note" not in j, j
+    else:
+        assert "extra = 1" in h["text"] and not h["sure"] and h["warnings"] and "gone.txt" in j["note"], j
+    t.cancel_merge()
+# a timeout ends the agent's children too (on Windows the agent is behind a .cmd shim)
+nap = "import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); time.sleep(60)"
+mcfg["custom_agents"] = {"fake": {"argv": [sys.executable, "-c", nap], "stdin": True}}
+began = time.time()
+assert t.run_agent("x", tmp, timeout=2) == "" and time.time() - began < 20
+assert t._edit_argv(t.AGENTS["claude"])[4] == "Read,Edit,Grep,Glob" and "workspace-write" in t._edit_argv(t.AGENTS["codex"])
+assert "" in t.AGENTS["claude"]["argv"] and "read-only" in t.AGENTS["codex"]["argv"]  # summaries stay tool-less
+t._queue, t.call_api = real_queue, real_api
+
 # a custom environment name is long-lived too, not one more feature branch
 os.makedirs(os.path.join(tmp, "custom"))
 with open(os.path.join(tmp, "custom", "config.json"), "w") as f:

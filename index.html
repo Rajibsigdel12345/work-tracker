@@ -135,6 +135,13 @@
     </div>
     <div id="wsList" style="display:flex;flex-direction:column;gap:4px;margin-top:8px;font-size:.82rem"></div>
   </div>
+  <div style="margin-top:12px;padding-top:10px;border-top:1px dashed var(--line);font-size:.8rem;color:var(--muted)">
+    <div>Merging: click a branch's <b>uat 8/9</b> or <b>not on …</b> chip to merge it there.</div>
+    <label style="display:flex;gap:8px;align-items:center;margin-top:8px"><input id="cfgMergeAi" type="checkbox"> Let the chosen AI resolve merge conflicts (sends it the conflicting code)</label>
+    <label style="display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap">Ask me before pushing a merge
+      <select id="cfgMergeReview" style="background:var(--card);border:1px solid var(--line);border-radius:8px;color:var(--fg);font:inherit;font-size:.85rem;padding:8px 10px"><option value="always">Always</option><option value="conflicts">Only if there were conflicts</option><option value="risky">Only if a resolution looks doubtful</option></select>
+      Merges into the base branch always ask.</label>
+  </div>
   <div id="cfgMsg" style="font-size:.8rem;color:var(--muted);margin-top:8px"></div>
 </div>
 </div>
@@ -143,5 +150,6 @@
 </div>
 
 <dialog id="actDlg"><div style="display:flex;justify-content:space-between;align-items:center"><b>Background tasks</b><button id="actClose" class="miniBtn">✕ Close</button></div><div id="actBody">Loading…</div></dialog>
+<dialog id="mergeDlg" aria-labelledby="mgTitle"><div style="display:flex;justify-content:space-between;align-items:center"><b id="mgTitle">Merge</b><button id="mgClose" class="miniBtn">✕ Close</button></div><div class="more">Merges the whole branch as pushed to origin, including other people's commits on it.</div><div id="mgList"></div><div id="mgJob"></div></dialog>
 <script src="work_status.js"></script>
 <script src="app.js"></script>

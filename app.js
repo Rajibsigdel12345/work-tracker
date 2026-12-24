@@ -174,7 +174,7 @@ function renderOverview(){
   $("#ovIntegration").innerHTML=rows.length?`<div class="ovcard"><div class="ovhead">Cross-service branch integration<span class="hint">grouped by branch name across services — a shared name is not proof of shared history; click one to view it</span></div>`+
     rows.map(({b,e})=>`<div class="ovrow"><span class="nm" data-br="${esc(b)}" title="${esc(b)} — view this branch">${esc(b)}</span>
       <span class="sv">${Array.from(e.pend).sort().map(s=>`<span class="chip dirty" title="pending in ${esc(s)}">${esc(s)}</span>`).join("")}${Array.from(e.merged).sort().map(s=>`<span class="chip mergedchip" title="merged in ${esc(s)}">${esc(s)}</span>`).join("")}</span>
-      ${e.pend.size&&e.merged.size?'<span class="chip noprod">partial</span>':""}</div>`).join("")+"</div>":"";
+      ${e.pend.size&&e.merged.size?'<span class="chip noprod">partial</span>':""}${e.pend.size?'<span>'+landed(repos.flatMap(r=>r.items.filter(i=>branchesOf(i).includes(b)).map(i=>[i,r.envs])),b)+'</span>':""}</div>`).join("")+"</div>":"";
   // recent activity: latest unmerged commits + commits already on production
   const acts=[];
   for(const r of repos){
@@ -306,12 +306,17 @@ function render(){
   saveState();
 }
 // has this work reached development / uat yet? (it is all still pending the base branch)
-function landed(pairs){ // [[item, envs of its repo]]
+// branch given: chips that are not complete open the merge dialog (repo narrows it to one service)
+function landed(pairs,branch,repo){ // [[item, envs of its repo]]
+  const chip=(cls,text,title,env)=>branch?'<button type="button" class="chip mergeTo '+cls+'" data-br="'+esc(branch)+'" data-env="'+esc(env)+'" data-repo="'+esc(repo||"")+'" title="'+esc(title)+' — click to merge">'+esc(text)+"</button>"
+    :'<span class="chip '+cls+'" title="'+esc(title)+'">'+esc(text)+"</span>";
   const tot={}, got={};
   for(const [i,envs] of pairs)for(const env of envs||[]){tot[env]=(tot[env]||0)+1;if((i.on||[]).includes(env))got[env]=(got[env]||0)+1;}
   return Object.keys(tot).map(env=>{const n=got[env]||0,all=tot[env];
     const [cls,text]=n===all?["mergedchip",env+" ✓"]:n?["dirty",env+" "+n+"/"+all]:["stash","not on "+env];
-    return '<span class="chip '+cls+'" title="'+n+" of "+all+" commits are on "+esc(env)+'">'+esc(text)+"</span>";}).join(" ");
+    const title=n+" of "+all+" commits are on "+env;
+    return n===all?'<span class="chip '+cls+'" title="'+esc(title)+'">'+esc(text)+"</span>":chip(cls,text,title,env);})
+    .concat(branch?[chip("stash","not on "+BL,"Not on the base branch yet","")]:[]).join(" ");
 }
 function branchCard(e,q){
   const svcs=Array.from(e.services).sort();
@@ -331,7 +336,7 @@ function branchCard(e,q){
     <span class="count ${e.count>60?"hot":""}">${e.count} commit${e.count===1?"":"s"}</span>
     <span class="br">last commit ${esc(e.last||"?")}</span>
     <span class="chip svcchip">${svcs.length} service${svcs.length>1?"s":""}</span>
-    ${landed((DATA.repos||[]).flatMap(r=>r.items.filter(i=>(!$("#authorSel").value||i.author===$("#authorSel").value)&&branchesOf(i).includes(e.name)).map(i=>[i,r.envs])))}
+    ${landed((DATA.repos||[]).flatMap(r=>r.items.filter(i=>(!$("#authorSel").value||i.author===$("#authorSel").value)&&branchesOf(i).includes(e.name)).map(i=>[i,r.envs])),e.name)}
   </summary><div class="items">
     ${summary}
     <div class="bsvcs">${svcs.map(s=>`<span class="chip">${esc(s)}</span>`).join(" ")}
@@ -382,7 +387,7 @@ function card(r,q,showMerged,bf){
         ?`<div class="brsummary"><span class="ai">✦ AI</span>${esc(ps.summary)}${stalePs?' <span class="chip dirty">outdated</span>':""}</div>`
         :(canPair?`<button class="analyzeBtn pairBtn" data-repo="${esc(r.name)}" data-branch="${esc(k)}">▶ Analyze this branch in this service</button>`:"");
       const gok=grpOpen.has(r.name+"::"+k);
-      return `<div class="brgrp"><div class="brgroup tog" data-gk="${esc(r.name)}::${esc(k)}">${esc(k)}<span class="chip">${arr.length}</span> ${landed((DATA.repos.find(x=>x.name===r.name)||r).items.filter(i=>(!$("#authorSel").value||i.author===$("#authorSel").value)&&(branchesOf(i)[0]||"mixed / other branches")===k).map(i=>[i,r.envs]))}<span class="twist">${gok?"▾":"▸"}</span></div>${
+      return `<div class="brgrp"><div class="brgroup tog" data-gk="${esc(r.name)}::${esc(k)}">${esc(k)}<span class="chip">${arr.length}</span> ${landed((DATA.repos.find(x=>x.name===r.name)||r).items.filter(i=>(!$("#authorSel").value||i.author===$("#authorSel").value)&&(branchesOf(i)[0]||"mixed / other branches")===k).map(i=>[i,r.envs]),canPair?k:"",r.name)}<span class="twist">${gok?"▾":"▸"}</span></div>${
         head}<div class="grpbody"${gok?"":" hidden"}><div class="grouprows">${
         arr.map((i,idx)=>row(i,idx>=FOLD)).join("")}</div>${
         arr.length>FOLD?`<button class="moreBtn" data-left="${arr.length-FOLD}" data-step="${FOLD}">Load more (+${Math.min(arr.length-FOLD,FOLD)})</button>`:""}</div></div>`;
@@ -652,6 +657,101 @@ $("#progChip").addEventListener("click",openAct);
 $("#progChip").addEventListener("keydown",e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();openAct();}});
 actDlg.addEventListener("close",()=>clearInterval(actTimer));
 $("#actClose").addEventListener("click",()=>actDlg.close());
+// ---- merge a feature branch into an environment / base branch, one service at a time ----
+const mgDlg=$("#mergeDlg");let mgCtx=null,mgTimer=0,mgSig="",mgJob={state:"idle"};
+const mgDone=new Set(), mgBusy=()=>["working","review","pushing"].includes(mgJob.state);
+function mgRows(){ // services where this branch still has commits the target lacks
+  const {br,env,repo}=mgCtx;
+  return ((DATA&&DATA.repos)||[]).filter(r=>!repo||r.name===repo).map(r=>({r,t:env||r.base})).filter(({r,t})=>
+    t&&(t===r.base||(r.envs||[]).includes(t))&&r.items.some(i=>branchesOf(i).includes(br)&&(t===r.base||!(i.on||[]).includes(t))));
+}
+function mgList(){
+  $("#mgTitle").textContent="Merge "+mgCtx.br+(mgCtx.env?" into "+mgCtx.env:"");
+  const rows=mgRows();
+  $("#mgList").innerHTML=rows.map(({r,t})=>'<div class="ovrow"><b>'+esc(r.name)+'</b><span class="chip">→ '+esc(t)+'</span>'+
+    (mgDone.has(r.name+"|"+mgCtx.br+"|"+t)?'<span class="chip mergedchip">pushed ✓</span>'
+      :'<button class="miniBtn mgStart" data-repo="'+esc(r.name)+'" data-target="'+esc(t)+'"'+(mgBusy()?" disabled":"")+'>Merge into '+esc(t)+'</button>')+'</div>').join("")
+    ||'<div class="more">Nothing left to merge here.</div>';
+}
+// laid out like VS Code's inline conflicts: actions on top, current green, incoming blue
+function mgHunk(h,f,i){
+  const badge=h.by==="ai"?(h.sure?'<span class="chip mergedchip">AI proposal</span>':'<span class="chip dirty">AI is not sure</span>')
+    :h.by==="saved"?'<span class="chip mergedchip">approved before</span>':h.by==="you"?'<span class="chip mergedchip">edited by you</span>':'<span class="chip dirty">needs you</span>';
+  const picks=[["ours","Accept Current"],["theirs","Accept Incoming"],["both","Accept Both"]].concat(h.ai!=null?[["ai","Accept AI proposal"]]:[],[["none","Remove both"]]);
+  const code=(cls,t)=>t?'<pre class="'+cls+'">'+esc(t.replace(/\n$/,""))+'</pre>':"";
+  return '<div class="mgHunk"><div class="mgBar">'+picks.map(([k,t])=>'<button class="mgPick" data-k="'+k+'">'+t+'</button>').join('<i>|</i>')+'<span class="more">line '+h.line+'</span></div>'+
+    code("ctx",h.before)+
+    '<div class="mgLbl cur">Current change — '+esc(mgJob.target)+'</div>'+(code("cur",h.ours)||'<pre class="cur"><i>(nothing)</i></pre>')+
+    '<div class="mgLbl inc">Incoming change — '+esc(mgJob.source)+'</div>'+(code("inc",h.theirs)||'<pre class="inc"><i>(nothing)</i></pre>')+
+    '<div class="mgLbl res">Result '+badge+' '+(h.warnings||[]).map(w=>'<span class="chip dirty">⚠ '+esc(w)+'</span>').join(" ")+' <span>'+esc(h.why||"")+'</span></div>'+
+    '<textarea aria-label="Resolved text" spellcheck="false" wrap="off" data-f="'+f+'" data-h="'+i+'"'+(h.text===null?' data-todo="1" placeholder="Not resolved yet: accept a side above or type the result"':"")+' rows="'+Math.min(24,Math.max(2,(h.text||"").split("\n").length))+'">\n'+esc(h.text||"")+'</textarea>'+
+    code("ctx",h.after)+'</div>';
+}
+function mgDiff(d){ // one collapsible block per file, added lines green and removed ones red
+  return String(d||"").split(/^(?=diff --git )/m).filter(Boolean).map(f=>'<details><summary>'+esc((f.match(/^diff --git a\/(.+?) b\//)||[,"changes"])[1])+'</summary><pre>'+
+    f.split("\n").map(l=>/^\+(?!\+\+ )/.test(l)?'<span class="add">'+esc(l)+'</span>':/^-(?!-- )/.test(l)?'<span class="del">'+esc(l)+'</span>':/^@@/.test(l)?'<span class="hd">'+esc(l)+'</span>':'<span>'+esc(l)+'</span>').join("")+'</pre></details>').join("");
+}
+function mgTexts(){
+  const texts=mgJob.files.map(f=>f.hunks.map(()=>null));
+  mgDlg.querySelectorAll("textarea").forEach(t=>{if(!t.dataset.todo)texts[t.dataset.f][t.dataset.h]=t.value;});
+  return texts;
+}
+function mgShow(){
+  const j=mgJob,el=$("#mgJob"),name=esc((j.repo||"")+": "+(j.source||"")+" → "+(j.target||""));
+  if(j.state==="working"||j.state==="pushing")el.innerHTML='<div><b>'+name+'</b> — '+esc(j.detail||j.state)+'…</div>'+(j.state==="working"?'<button class="miniBtn mgCancel">Cancel</button>':"");
+  else if(j.state==="failed")el.innerHTML='<div class="err"><b>'+name+'</b> — '+esc(j.error||"failed")+'</div>';
+  else if(j.state==="done")el.innerHTML='<div><span class="chip mergedchip">pushed ✓</span> <b>'+name+'</b> — commit '+esc(j.commit||"")+' is on origin/'+esc(j.target)+'</div>';
+  else if(j.state==="review")el.innerHTML='<div><b>'+name+'</b> — nothing is pushed until you approve.</div>'+
+    (j.note?'<div class="err">'+esc(j.note)+'</div>':"")+
+    (j.files.length?j.files.map((f,n)=>'<h4>'+esc(f.path)+' <button class="miniBtn mgEdit" data-f="'+n+'" title="Opens this file with its open conflicts marked">Open in editor</button> <button class="miniBtn mgResolve" data-f="'+n+'" title="After saving in the editor: use that version here">Resolve from editor</button></h4>'+(f.problem?'<div class="err">'+esc(f.problem)+'</div>':"")+f.hunks.map((h,i)=>mgHunk(h,n,i)).join("")).join(""):'<div>No conflicts.</div>')+
+    '<h4>Everything git merged by itself</h4><pre>'+esc(j.stat||"nothing")+'</pre>'+mgDiff(j.diff)+''+
+    '<div id="mgErr" class="err" role="alert"></div><div><button id="mgApprove" class="miniBtn">Approve and push to origin/'+esc(j.target)+'</button> <button class="miniBtn mgCancel">Reject</button></div>';
+  else el.innerHTML="";
+}
+async function mgPoll(){
+  try{mgJob=await (await fetch("/api/merge",{cache:"no-store"})).json();}catch(e){return;}
+  const sig=[mgJob.id,mgJob.state,mgJob.detail,mgJob.rev].join("|");
+  if(sig===mgSig)return; // leave the review alone while it is being edited
+  mgSig=sig;
+  if(mgJob.state==="done")mgDone.add(mgJob.repo+"|"+mgJob.source+"|"+mgJob.target);
+  mgShow();if(mgCtx)mgList();
+}
+function openMerge(br,env,repo){
+  mgCtx={br,env,repo};mgSig="";mgList();if(!mgDlg.open)mgDlg.showModal();
+  mgPoll();clearInterval(mgTimer);mgTimer=setInterval(mgPoll,1500);
+}
+mgDlg.addEventListener("close",()=>clearInterval(mgTimer));
+$("#mgClose").addEventListener("click",()=>mgDlg.close());
+mgDlg.addEventListener("input",e=>{if(e.target.matches("textarea"))delete e.target.dataset.todo;});
+mgDlg.addEventListener("click",async e=>{
+  const b=e.target.closest("button");if(!b)return;
+  if(b.matches(".mgStart")){
+    document.querySelectorAll(".mgStart").forEach(x=>{x.disabled=true;});
+    const r=await post("/api/merge",{repo:b.dataset.repo,source:mgCtx.br,target:b.dataset.target});
+    mgSig="";await mgPoll();
+    if(!r.ok){$("#mgJob").insertAdjacentHTML("afterbegin",'<div class="err">'+esc(r.error||"could not start")+'</div>');mgList();}
+  }else if(b.matches(".mgPick")){
+    const t=b.closest(".mgHunk").querySelector("textarea"),h=mgJob.files[t.dataset.f].hunks[t.dataset.h],k=b.dataset.k;
+    t.value=k==="both"?h.ours+h.theirs:k==="none"?"":h[k];delete t.dataset.todo;
+  }else if(b.matches(".mgCancel")){b.disabled=true;await post("/api/merge/cancel",{});mgPoll();}
+  else if(b.matches(".mgEdit,.mgResolve")){
+    const r=await post(b.matches(".mgEdit")?"/api/merge/open":"/api/merge/resolve",{id:mgJob.id,file:+b.dataset.f,texts:mgTexts()});
+    $("#mgErr").textContent=r.ok?"":r.error||"could not do that";
+    if(!r.ok)$("#mgErr").scrollIntoView({block:"nearest"});else mgPoll(); // redraws only when the editor's version was taken over
+  }
+  else if(b.id==="mgApprove"){
+    b.disabled=true;
+    const r=await post("/api/merge/approve",{id:mgJob.id,texts:mgTexts()});
+    if(!r.ok){b.disabled=false;$("#mgErr").textContent=r.error||"could not approve";return;}
+    mgPoll();
+  }
+});
+document.addEventListener("click",e=>{
+  const b=e.target.closest(".mergeTo");if(!b)return;
+  e.preventDefault();e.stopPropagation(); // the chip sits inside a card's clickable header
+  openMerge(b.dataset.br,b.dataset.env,b.dataset.repo);
+},true);
+if(location.protocol!=="file:")mgPoll().then(()=>{if(mgBusy())openMerge(mgJob.source,mgJob.target,mgJob.repo);}); // a review survives a reload
 // ---- workspaces ----
 async function loadWorkspaces(){
   try{
@@ -684,7 +784,7 @@ $("#cfgTest").addEventListener("click",async()=>{
 });
 $("#cfgSave").addEventListener("click",async()=>{
   const filt=$("#cfgRemote").value.trim();
-  const res=await post("/api/config",{agent:$("#cfgAgent").value,api_url:$("#cfgApiUrl").value.trim(),api_model:$("#cfgApiModel").value.trim(),api_key:$("#cfgApiKey").value,remote_filter:filt,base_branch:$("#cfgBase").value.trim(),source:$("#cfgSource").value,root:cfgRoot});
+  const res=await post("/api/config",{agent:$("#cfgAgent").value,api_url:$("#cfgApiUrl").value.trim(),api_model:$("#cfgApiModel").value.trim(),api_key:$("#cfgApiKey").value,remote_filter:filt,base_branch:$("#cfgBase").value.trim(),merge_ai:$("#cfgMergeAi").checked,merge_review:$("#cfgMergeReview").value,source:$("#cfgSource").value,root:cfgRoot});
   if(!res.ok){cfgMsg("Save failed: "+(res.error||"?"));return;}
   const changed=cfgRoot!==savedRoot||filt!==savedFilter;savedRoot=cfgRoot;savedFilter=filt;
   if(changed)$("#analyzeAll").click(); // new root / remote => scan it now
@@ -754,6 +854,7 @@ async function loadConfig(){
     $("#cfgApiKey").value="";$("#cfgApiKey").placeholder=c.has_key?"saved (leave blank to keep)":"not needed for local models";
     $("#cfgRemote").value=c.remote_filter||"";$("#cfgBase").value=c.base_branch&&c.base_branch!=="auto"?c.base_branch:"";
     $("#cfgSource").value=c.source==="local"?"local":"remote";
+    $("#cfgMergeAi").checked=!!c.merge_ai;$("#cfgMergeReview").value=c.merge_review||"always";
     cfgRoot=savedRoot=c.root||"";savedFilter=c.remote_filter||"";showRoot();loadRemotes();
     $("#wsCur").textContent=c.workspace||"Default";
     document.title="Work Tracker"+(c.workspace?" — "+c.workspace:"");
