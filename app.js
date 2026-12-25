@@ -657,21 +657,24 @@ $("#progChip").addEventListener("click",openAct);
 $("#progChip").addEventListener("keydown",e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();openAct();}});
 actDlg.addEventListener("close",()=>clearInterval(actTimer));
 $("#actClose").addEventListener("click",()=>actDlg.close());
-// ---- merge a feature branch into an environment / base branch, one service at a time ----
-const mgDlg=$("#mergeDlg");let mgCtx=null,mgTimer=0,mgSig="",mgJob={state:"idle"};
-const mgDone=new Set(), mgBusy=()=>["working","review","pushing"].includes(mgJob.state);
+// ---- merge a feature branch into an environment / base branch; services run side by side ----
+const mgDlg=$("#mergeDlg");let mgCtx=null,mgTimer=0,mgSig="",mgListSig="",mgSel="",mgPin=false,mgSeq=0,mgJobs=[],mgJob={state:"idle"};
+const mgDraft={}, mgIsOpen=j=>["queued","working","review","pushing"].includes(j.state), mgBusy=()=>mgJobs.some(mgIsOpen);
+const mgChip=j=>'<span class="chip '+(j.state==="done"?"mergedchip":j.state==="review"||j.state==="failed"?"dirty":"")+'">'+({queued:"waiting",working:"merging…",review:"needs your review",pushing:"pushing…",done:"pushed ✓",failed:"stopped"})[j.state]+'</span>';
 function mgRows(){ // services where this branch still has commits the target lacks
   const {br,env,repo}=mgCtx;
   return ((DATA&&DATA.repos)||[]).filter(r=>!repo||r.name===repo).map(r=>({r,t:env||r.base})).filter(({r,t})=>
     t&&(t===r.base||(r.envs||[]).includes(t))&&r.items.some(i=>branchesOf(i).includes(br)&&(t===r.base||!(i.on||[]).includes(t))));
 }
 function mgList(){
-  $("#mgTitle").textContent="Merge "+mgCtx.br+(mgCtx.env?" into "+mgCtx.env:"");
-  const rows=mgRows();
-  $("#mgList").innerHTML=rows.map(({r,t})=>'<div class="ovrow"><b>'+esc(r.name)+'</b><span class="chip">→ '+esc(t)+'</span>'+
-    (mgDone.has(r.name+"|"+mgCtx.br+"|"+t)?'<span class="chip mergedchip">pushed ✓</span>'
-      :'<button class="miniBtn mgStart" data-repo="'+esc(r.name)+'" data-target="'+esc(t)+'"'+(mgBusy()?" disabled":"")+'>Merge into '+esc(t)+'</button>')+'</div>').join("")
-    ||'<div class="more">Nothing left to merge here.</div>';
+  $("#mgTitle").textContent=mgCtx?"Merge "+mgCtx.br+(mgCtx.env?" into "+mgCtx.env:""):"Merges";
+  const rows=mgCtx?mgRows().map(x=>({...x,j:mgJobs.filter(j=>j.repo===x.r.name&&j.source===mgCtx.br&&j.target===x.t).pop()})):[];
+  const fresh=rows.filter(({j})=>!j||j.state==="failed").length;
+  $("#mgList").innerHTML=!mgCtx?"":(rows.map(({r,t,j})=>'<div class="ovrow"><b>'+esc(r.name)+'</b><span class="chip">→ '+esc(t)+'</span>'+(j?mgChip(j):"")+
+    (j&&mgIsOpen(j)?"":'<button class="miniBtn mgStart'+(j&&j.state==="done"?"":" mgFresh")+'" data-repo="'+esc(r.name)+'" data-target="'+esc(t)+'">'+(!j?"Merge into "+esc(t):j.state==="done"?"Merge again":"Try again")+'</button>')+'</div>').join("")
+    ||'<div class="more">Nothing left to merge here.</div>')+(fresh>1?'<button class="miniBtn mgAll">Merge all '+fresh+' services</button>':"");
+  $("#mgJobs").innerHTML=mgJobs.length?'<h4>All merges</h4>'+mgJobs.map(j=>'<div class="ovrow'+(j.id===mgSel?" sel":"")+'"><b>'+esc(j.repo)+'</b><span>'+esc(j.source)+' → '+esc(j.target)+'</span>'+mgChip(j)+
+    '<span class="more">'+esc(j.state==="done"?j.commit||"":mgIsOpen(j)&&j.state!=="review"?j.detail||"":"")+'</span><button class="miniBtn mgOpen" data-id="'+esc(j.id)+'">'+(j.state==="review"?"Review":"Show")+'</button></div>').join(""):"";
 }
 // laid out like VS Code's inline conflicts: actions on top, current green, incoming blue
 function mgHunk(h,f,i){
@@ -698,7 +701,7 @@ function mgTexts(){
 }
 function mgShow(){
   const j=mgJob,el=$("#mgJob"),name=esc((j.repo||"")+": "+(j.source||"")+" → "+(j.target||""));
-  if(j.state==="working"||j.state==="pushing")el.innerHTML='<div><b>'+name+'</b> — '+esc(j.detail||j.state)+'…</div>'+(j.state==="working"?'<button class="miniBtn mgCancel">Cancel</button>':"");
+  if(["queued","working","pushing"].includes(j.state))el.innerHTML='<div><b>'+name+'</b> — '+esc(j.detail||j.state)+'…</div>'+(j.state!=="pushing"?'<button class="miniBtn mgCancel">Cancel</button>':"");
   else if(j.state==="failed")el.innerHTML='<div class="err" style="white-space:pre-wrap;overflow-wrap:anywhere"><b>'+name+'</b> — '+esc(j.error||"failed")+'</div>';
   else if(j.state==="done")el.innerHTML='<div><span class="chip mergedchip">pushed ✓</span> <b>'+name+'</b> — commit '+esc(j.commit||"")+' is on origin/'+esc(j.target)+'</div>'+((j.hooked||[]).length?'<div>Your commit hooks also changed: '+esc(j.hooked.join(", "))+'</div>':"");
   else if(j.state==="review")el.innerHTML='<div><b>'+name+'</b> — nothing is pushed until you approve.</div>'+
@@ -707,51 +710,75 @@ function mgShow(){
     '<h4>'+(j.fix?"The whole merge":"Everything git merged by itself")+'</h4><pre>'+esc(j.stat||"nothing")+'</pre>'+mgDiff(j.diff)+''+
     '<div id="mgErr" class="err" role="alert"></div><div><button id="mgApprove" class="miniBtn">Approve and push to origin/'+esc(j.target)+'</button> <button class="miniBtn mgCancel">Reject</button></div>';
   else el.innerHTML="";
+  const d=mgDraft[j.id];
+  if(j.state==="review"&&d&&d.rev===j.rev)el.querySelectorAll("textarea").forEach(t=>{const x=(d.texts[t.dataset.f]||[])[t.dataset.h];if(x!=null){t.value=x;delete t.dataset.todo;}});
 }
 async function mgPoll(){
-  try{mgJob=await (await fetch("/api/merge",{cache:"no-store"})).json();}catch(e){return;}
-  const sig=[mgJob.id,mgJob.state,mgJob.detail,mgJob.rev].join("|");
-  if(sig===mgSig)return; // leave the review alone while it is being edited
-  mgSig=sig;
-  if(mgJob.state==="done")mgDone.add(mgJob.repo+"|"+mgJob.source+"|"+mgJob.target);
-  mgShow();if(mgCtx)mgList();
+  const seq=++mgSeq,get=u=>fetch(u,{cache:"no-store"}).then(r=>r.json());
+  try{
+    const l=await get("/api/merge");if(seq!==mgSeq)return;
+    mgJobs=l.jobs||[];
+    const need=mgJobs.filter(j=>j.state==="review").length,run=mgJobs.filter(mgIsOpen).length-need,nav=$("#mgNav");
+    nav.style.display=need+run?"":"none";
+    nav.textContent="Merges: "+[need?need+" to review":"",run?run+" in progress":""].filter(Boolean).join(", ");
+    if(!mgDlg.open)return;
+    // stay on the chosen merge; once it is pushed, move on to the next one that needs a review
+    const cur=mgJobs.find(j=>j.id===mgSel);
+    const s=cur&&(mgPin||cur.state!=="done")?cur:mgJobs.find(j=>j.state==="review")||cur||mgJobs.find(mgIsOpen)||mgJobs[mgJobs.length-1];
+    mgSel=s?s.id:"";
+    const lsig=JSON.stringify([mgJobs,mgSel]);
+    if(lsig!==mgListSig){mgListSig=lsig;mgList();}
+    const sig=s?[s.id,s.state,s.detail,s.rev].join("|"):"";
+    if(sig===mgSig)return; // leave the review alone while it is being edited
+    const full=s?await get("/api/merge?id="+s.id):{state:"idle"};
+    if(seq!==mgSeq)return;
+    if(mgJob.state==="review")mgDraft[mgJob.id]={rev:mgJob.rev,texts:mgTexts()}; // typed text survives a look at another merge
+    mgSig=sig;mgJob=full;mgShow();
+  }catch(e){}
 }
-function openMerge(br,env,repo){
-  mgCtx={br,env,repo};mgSig="";mgList();if(!mgDlg.open)mgDlg.showModal();
-  mgPoll();clearInterval(mgTimer);mgTimer=setInterval(mgPoll,1500);
+function mgLoop(){ // keeps the sidebar count alive after the dialog is closed
+  clearTimeout(mgTimer);
+  mgPoll().finally(()=>{clearTimeout(mgTimer);if(mgDlg.open||mgBusy())mgTimer=setTimeout(mgLoop,mgDlg.open?1500:5000);});
 }
-mgDlg.addEventListener("close",()=>clearInterval(mgTimer));
+function openMerge(ctx){
+  mgCtx=ctx;mgSig=mgListSig="";$("#mgStartErr").textContent="";mgList();if(!mgDlg.open)mgDlg.showModal();
+  mgLoop();
+}
+$("#mgNav").addEventListener("click",()=>openMerge(null));
 $("#mgClose").addEventListener("click",()=>mgDlg.close());
 mgDlg.addEventListener("input",e=>{if(e.target.matches("textarea"))delete e.target.dataset.todo;});
 mgDlg.addEventListener("click",async e=>{
   const b=e.target.closest("button");if(!b)return;
-  if(b.matches(".mgStart")){
-    document.querySelectorAll(".mgStart").forEach(x=>{x.disabled=true;});
-    const r=await post("/api/merge",{repo:b.dataset.repo,source:mgCtx.br,target:b.dataset.target});
-    mgSig="";await mgPoll();
-    if(!r.ok){$("#mgJob").insertAdjacentHTML("afterbegin",'<div class="err">'+esc(r.error||"could not start")+'</div>');mgList();}
-  }else if(b.matches(".mgPick")){
+  if(b.matches(".mgStart,.mgAll")){
+    const todo=(b.matches(".mgAll")?[...mgDlg.querySelectorAll(".mgFresh")]:[b]).map(x=>({repo:x.dataset.repo,source:mgCtx.br,target:x.dataset.target})),errs=[];
+    mgDlg.querySelectorAll(".mgStart,.mgAll").forEach(x=>{x.disabled=true;});
+    for(const t of todo){const r=await post("/api/merge",t);if(!r.ok)errs.push(r.error||t.repo+": could not start");}
+    $("#mgStartErr").textContent=errs.join(" · ");
+    if(mgJob.state!=="review"){mgSel="";mgPin=false;}
+    mgListSig="";mgLoop();
+  }else if(b.matches(".mgOpen")){mgSel=b.dataset.id;mgPin=true;mgLoop();}
+  else if(b.matches(".mgPick")){
     const t=b.closest(".mgHunk").querySelector("textarea"),h=mgJob.files[t.dataset.f].hunks[t.dataset.h],k=b.dataset.k;
     t.value=k==="both"?h.ours+h.theirs:k==="none"?"":h[k];delete t.dataset.todo;
-  }else if(b.matches(".mgCancel")){b.disabled=true;await post("/api/merge/cancel",{});mgPoll();}
+  }else if(b.matches(".mgCancel")){b.disabled=true;mgPin=false;await post("/api/merge/cancel",{id:mgJob.id});mgLoop();}
   else if(b.matches(".mgEdit,.mgResolve")){
     const r=await post(b.matches(".mgEdit")?"/api/merge/open":"/api/merge/resolve",{id:mgJob.id,file:+b.dataset.f,texts:mgTexts()});
     $("#mgErr").textContent=r.ok?"":r.error||"could not do that";
-    if(!r.ok)$("#mgErr").scrollIntoView({block:"nearest"});else mgPoll(); // redraws only when the editor's version was taken over
+    if(!r.ok)$("#mgErr").scrollIntoView({block:"nearest"});else mgLoop(); // redraws only when the editor's version was taken over
   }
   else if(b.id==="mgApprove"){
     b.disabled=true;
     const r=await post("/api/merge/approve",{id:mgJob.id,texts:mgTexts()});
     if(!r.ok){b.disabled=false;$("#mgErr").textContent=r.error||"could not approve";return;}
-    mgPoll();
+    mgPin=false;mgLoop();
   }
 });
 document.addEventListener("click",e=>{
   const b=e.target.closest(".mergeTo");if(!b)return;
   e.preventDefault();e.stopPropagation(); // the chip sits inside a card's clickable header
-  openMerge(b.dataset.br,b.dataset.env,b.dataset.repo);
+  openMerge({br:b.dataset.br,env:b.dataset.env,repo:b.dataset.repo});
 },true);
-if(location.protocol!=="file:")mgPoll().then(()=>{if(mgBusy())openMerge(mgJob.source,mgJob.target,mgJob.repo);}); // a review survives a reload
+if(location.protocol!=="file:")mgPoll().then(()=>{if(mgBusy())openMerge(null);}); // a review survives a reload
 // ---- workspaces ----
 async function loadWorkspaces(){
   try{
@@ -784,7 +811,7 @@ $("#cfgTest").addEventListener("click",async()=>{
 });
 $("#cfgSave").addEventListener("click",async()=>{
   const filt=$("#cfgRemote").value.trim();
-  const res=await post("/api/config",{agent:$("#cfgAgent").value,api_url:$("#cfgApiUrl").value.trim(),api_model:$("#cfgApiModel").value.trim(),api_key:$("#cfgApiKey").value,remote_filter:filt,base_branch:$("#cfgBase").value.trim(),merge_ai:$("#cfgMergeAi").checked,merge_review:$("#cfgMergeReview").value,source:$("#cfgSource").value,root:cfgRoot});
+  const res=await post("/api/config",{agent:$("#cfgAgent").value,api_url:$("#cfgApiUrl").value.trim(),api_model:$("#cfgApiModel").value.trim(),api_key:$("#cfgApiKey").value,remote_filter:filt,base_branch:$("#cfgBase").value.trim(),merge_ai:$("#cfgMergeAi").checked,merge_review:$("#cfgMergeReview").value,merge_parallel:+$("#cfgMergeParallel").value,source:$("#cfgSource").value,root:cfgRoot});
   if(!res.ok){cfgMsg("Save failed: "+(res.error||"?"));return;}
   const changed=cfgRoot!==savedRoot||filt!==savedFilter;savedRoot=cfgRoot;savedFilter=filt;
   if(changed)$("#analyzeAll").click(); // new root / remote => scan it now
@@ -854,7 +881,7 @@ async function loadConfig(){
     $("#cfgApiKey").value="";$("#cfgApiKey").placeholder=c.has_key?"saved (leave blank to keep)":"not needed for local models";
     $("#cfgRemote").value=c.remote_filter||"";$("#cfgBase").value=c.base_branch&&c.base_branch!=="auto"?c.base_branch:"";
     $("#cfgSource").value=c.source==="local"?"local":"remote";
-    $("#cfgMergeAi").checked=!!c.merge_ai;$("#cfgMergeReview").value=c.merge_review||"always";
+    $("#cfgMergeAi").checked=!!c.merge_ai;$("#cfgMergeReview").value=c.merge_review||"always";$("#cfgMergeParallel").value=c.merge_parallel||3;
     cfgRoot=savedRoot=c.root||"";savedFilter=c.remote_filter||"";showRoot();loadRemotes();
     $("#wsCur").textContent=c.workspace||"Default";
     document.title="Work Tracker"+(c.workspace?" — "+c.workspace:"");
@@ -908,17 +935,33 @@ load();
 if(location.protocol!=="file:"){
   // version in the sidebar; one button that checks, then offers the newer release
   const ub=$("#updBtn");let upd={},ready=false;
+  // release notes: shown once per version, before the update or (if not seen then) after it
+  const relDlg=$("#relDlg"),relMd=s=>esc(s.replace(/\r/g,"")).replace(/^#+ (.+)$/gm,"<b>$1</b>").replace(/\*\*(.+?)\*\*/g,"<b>$1</b>").replace(/\x60([^\x60]+)\x60/g,"<code>$1</code>")
+    .replace(/(?:^[-*] .*(?:\n|$))+/gm,l=>"<ul>"+l.trim().split("\n").map(x=>"<li>"+x.slice(2)+"</li>").join("")+"</ul>");
+  const showRel=()=>{
+    if(relDlg.open)return;
+    $("#relTitle").textContent=upd.newer?"Work Tracker "+upd.latest+" is available":"What's new in "+upd.latest;
+    $("#relNotes").innerHTML=relMd(upd.notes||"No release notes.");
+    $("#relGo").style.display=upd.newer?"":"none";$("#relGo").textContent=upd.can_install?"Update now":"Open the download page";
+    $("#relClose").textContent=upd.newer?"Later":"Close";
+    relDlg.showModal();
+  };
+  $("#relClose").addEventListener("click",()=>relDlg.close());
+  $("#relGo").addEventListener("click",()=>{relDlg.close();ub.onclick();});
+  relDlg.addEventListener("close",()=>post("/api/release-seen",{version:upd.latest})); // Esc counts too
+  setInterval(()=>{if(!ready&&!ub.disabled&&!relDlg.open)checkUpdate();},6*3600*1000); // the app may stay open for days
   const checkUpdate=async manual=>{
     if(manual){ub.disabled=true;ub.textContent="Checking…";}
     upd=await fetch("/api/update"+(manual?"?manual=1":""),{cache:"no-store"}).then(r=>r.json()).catch(()=>({}));
     if(upd.current)$("#ver").textContent="· v"+upd.current;
     ub.disabled=false;
     ub.textContent=upd.newer?"Update to "+upd.latest:!manual?"Check for updates":upd.latest?"Up to date ✓":"Check failed — retry";
+    if(upd.newer?manual||upd.seen!==upd.latest:upd.latest&&upd.latest==="v"+upd.current&&upd.seen!==upd.latest)showRel();
   };
   const restart=async()=>{
     ub.disabled=true;ub.textContent="Restarting…";
     const r=await post("/api/restart",{});
-    if(!r.ok){ub.textContent="Close and reopen to finish";return;}
+    if(!r.ok){ub.textContent=r.error||"Close and reopen to finish";ub.disabled=!r.error;return;}
     for(let i=0;i<60;i++){ // the new version takes over this port, then reload
       await new Promise(done=>setTimeout(done,1000));
       if(i&&await fetch("/api/meta",{cache:"no-store"}).then(x=>x.ok).catch(()=>false))return location.reload();

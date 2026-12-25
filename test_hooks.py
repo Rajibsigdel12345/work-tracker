@@ -172,10 +172,12 @@ def fake_api(cfg, prompt, timeout=0):
     tok = re.search(r"(@@\w{8})BEGIN", prompt).group(1)
     return f"SURE: {sure[0]}\nWHY: keeps both imports\n{tok}BEGIN\n{answer[0]}{tok}END"
 real_api, t.call_api = t.call_api, fake_api
+def job():
+    return list(t.MERGES.values())[-1]
 def settle():
     for _ in range(600):
-        if t.MERGE["state"] not in ("working", "pushing"):
-            return t.public_merge()
+        if job()["state"] not in ("queued", "working", "pushing"):
+            return t.public_merge(job()["id"])
         time.sleep(0.1)
     raise AssertionError("merge hung")
 def merge(source, target):
@@ -198,7 +200,7 @@ j = merge("feat", "development")
 assert j["state"] == "review" and remote("development") == before, j
 h = j["files"][0]["hunks"][0]
 assert (h["ours"], h["theirs"], h["by"], h["warnings"]) == ("import re\n", "import json\n", "ai", []), h
-assert "another merge" in t.start_merge({"repo": "m", "source": "feat", "target": "uat"})
+assert "already in the list" in t.start_merge({"repo": "m", "source": "feat", "target": "development"})
 assert "unresolved" in approve(j, [[None]]) and "markers" in approve(j, [["<<<<<<< x\n"]])
 assert "does not parse" in approve(j, [["import (\n"]]) and approve({"id": "x"}, [["a"]])
 assert not approve(j, [["import json\nimport re"]])
@@ -207,7 +209,7 @@ assert j["state"] == "done", j
 shown = subprocess.run(["git", "-C", origin, "show", "development:a.py"], capture_output=True).stdout
 assert shown == b"import os\r\nimport json\r\nimport re\r\n# =======\r\n", shown
 assert remote("development^1") == before and remote("development^2") == remote("feat")
-assert not os.path.exists(t._MERGE_WT) and g("status", "--porcelain") == "" and g("branch", "--show-current") == "production"
+assert not os.path.exists(job()["_wt"]) and g("status", "--porcelain") == "" and g("branch", "--show-current") == "production"
 
 # the same conflict on the next environment reuses the approved text; "risky" lets it through
 mcfg["merge_review"] = "risky"; n = len(prompts)
@@ -219,8 +221,8 @@ assert "already in" in merge("feat", "uat")["error"]
 before = remote("production")
 j = merge("clean", "production")
 assert j["state"] == "review" and not j["files"] and "new.txt" in j["stat"], j
-t.cancel_merge()
-assert t.MERGE["state"] == "failed" and remote("production") == before and not os.path.exists(t._MERGE_WT)
+t.cancel_merge({"id": job()["id"]})
+assert job()["state"] == "failed" and remote("production") == before and not os.path.exists(job()["_wt"])
 
 # delete/modify is left to a person
 assert "gone.txt" in merge("deleter", "uat")["error"]
@@ -234,12 +236,12 @@ for ans, ai in (("import re\n", True), ("<<<<<<< x\n", True), ("import re\nimpor
     fresh(); answer[0], mcfg["merge_ai"] = ans, ai
     j = merge("feat", "uat"); h = j["files"][0]["hunks"][0]
     assert j["state"] == "review" and (h["warnings"] or h["text"] is None), (ans, ai, j)
-    t.cancel_merge()
+    t.cancel_merge({"id": job()["id"]})
 
 # unsure with no text means undecided, not "delete both sides"
 fresh(); mcfg["merge_ai"], answer[0], sure[0] = True, "", "no"
 assert merge("feat", "uat")["files"][0]["hunks"][0]["text"] is None
-t.cancel_merge(); answer[0], sure[0] = "import re\nimport json\n", "yes"
+t.cancel_merge({"id": job()["id"]}); answer[0], sure[0] = "import re\nimport json\n", "yes"
 
 # the code editor: unresolved blocks get standard markers, and only a finished file is taken back
 fresh(); mcfg.update(merge_ai=False)
@@ -254,9 +256,9 @@ assert "markers" in t.edit_merge(ref, True) and "match" in t.edit_merge(dict(ref
 with open(opened[0], "w", newline="", encoding="utf-8") as f:  # a BOM and no last newline, as some tools save
     f.write(chr(0xFEFF) + "import os\r\nimport json, re\r\n# =======")
 assert not t.edit_merge(ref, True)
-h = t.public_merge()["files"][0]["hunks"][0]
+h = t.public_merge(job()["id"])["files"][0]["hunks"][0]
 assert (h["text"], h["by"]) == ("import json, re\n", "you"), h
-t.cancel_merge()
+t.cancel_merge({"id": job()["id"]})
 
 # someone pushed during the review: refused, never forced over
 fresh(); mcfg.update(merge_ai=True, merge_review="always")
@@ -282,7 +284,7 @@ with open(pre, "w", newline="\n") as f:
 os.chmod(pre, 0o755)
 fresh(); mcfg.update(merge_ai=False)
 j = merge("raw", "uat")
-with open(os.path.join(t._MERGE_WT, "gone.txt"), "w") as f:
+with open(os.path.join(job()["_wt"], "gone.txt"), "w") as f:
     f.write("stray edit")
 assert not approve(j, [])
 j = settle()
@@ -306,13 +308,54 @@ for text, state in (("good", "done"), ("good  # noqa", "review"), ("bad again", 
     fresh(); fix[0] = text; mcfg["merge_review"] = "risky"
     j = merge("bad", "uat")
     assert j["state"] == state, (text, j)
-    t.cancel_merge()
+    t.cancel_merge({"id": job()["id"]})
 fresh()  # a CLI agent: its edits to other files are dropped
 hcli = "import sys; sys.stdin.read(); s = open('hook.txt').read(); open('hook.txt', 'w', newline='').write(s.replace('bad', 'good')); open('gone.txt', 'w').write('oops'); print('DONE')"
 mcfg.update(agent="fake", custom_agents={"fake": {"argv": ["x"], "edit_argv": [sys.executable, "-c", hcli], "stdin": True}})
 j = merge("bad", "uat")
 assert j["state"] == "done" and pushed() == "neat\ngood\nend\n" and pushed("uat:gone.txt") == "changed\n", j
 os.remove(pre); mcfg.update(agent="api", merge_review="always"); t.call_api = fake_api
+
+# several services at once: one merge per service, a limit over all, approved pushes first
+import shutil, threading
+m2, origin2 = os.path.join(tmp, "m2"), os.path.join(tmp, "origin2.git")
+fresh(); shutil.copytree(m, m2); shutil.copytree(origin, origin2)
+subprocess.run(["git", "-C", m2, "remote", "set-url", "origin", origin2], check=True)
+with open(t.STATUS, "w") as f:
+    json.dump({"repos": [{"name": "m", "path": m}, {"name": "m2", "path": m2}]}, f)
+gate = threading.Event(); gate.set()
+t.call_api = lambda *a: gate.wait(60) and fake_api(*a)
+answer[0] = "import re\nimport json\n"
+def add(repo, source):
+    assert not t.start_merge({"repo": repo, "source": source, "target": "uat"})
+    return job()
+def reach(j, state):
+    for _ in range(600):
+        if j["state"] == state:
+            return
+        time.sleep(0.1)
+    raise AssertionError((state, j))
+mcfg["merge_parallel"] = 1
+a = add("m", "feat"); reach(a, "review")
+gate.clear()
+b, c = add("m", "clean"), add("m2", "feat")
+assert c["state"] == "working"  # a review uses no slot
+assert b["state"] == "queued" and "this service" in b["detail"], b
+assert not approve(a, [["import re\nimport json\n"]]) and a["state"] == "queued" and "at a time" in a["detail"], a
+t.cancel_merge({"id": b["id"]})
+assert b["state"] == "failed" and os.path.exists(a["_wt"])  # a waiting merge does not own the worktree
+b = add("m", "clean")
+gate.set(); reach(a, "done"); reach(c, "review"); reach(b, "review")
+assert "import json" in pushed("uat:a.py")
+t.cancel_merge({"id": b["id"]}); t.cancel_merge({"id": c["id"]}); t.cancel_merge({"id": "nope"}); t.cancel_merge({"id": []})
+fresh(); gate.clear(); mcfg["merge_parallel"] = 2
+a, c = add("m", "feat"), add("m2", "feat")
+assert a["state"] == c["state"] == "working" and t._merging() and len(t.public_merges()["jobs"]) >= 2
+gate.set(); reach(a, "review"); reach(c, "review")
+assert not t._merging()
+for x in (a, c):
+    t.cancel_merge({"id": x["id"]})
+t.call_api = fake_api
 
 # a CLI agent edits the files itself; edits outside the conflict or in other files are shown, not hidden
 cli = os.path.join(tmp, "cli.py")
@@ -335,7 +378,7 @@ for how in ("tidy", "wild"):
         assert h["text"] == "import re\nimport json\n" and h["sure"] and not h["warnings"] and "note" not in j, j
     else:
         assert "extra = 1" in h["text"] and not h["sure"] and h["warnings"] and "gone.txt" in j["note"], j
-    t.cancel_merge()
+    t.cancel_merge({"id": job()["id"]})
 # a timeout ends the agent's children too (on Windows the agent is behind a .cmd shim)
 nap = "import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); time.sleep(60)"
 mcfg["custom_agents"] = {"fake": {"argv": [sys.executable, "-c", nap], "stdin": True}}

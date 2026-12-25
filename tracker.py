@@ -25,7 +25,7 @@ import ast, json, os, re, shutil, subprocess, sys, time, glob, threading
 import encodings.idna, hashlib, http.server, shutil, socket, socketserver, traceback
 import urllib.error, urllib.parse, urllib.request, webbrowser
 
-VERSION = "1.6.0"  # bump, then publish a release tagged v<VERSION>
+VERSION = "1.7.0"  # bump, then publish a release tagged v<VERSION>
 REPO = "Rajibsigdel12345/work-tracker"
 
 FROZEN = getattr(sys, "frozen", False)  # built into an exe by PyInstaller
@@ -207,7 +207,8 @@ DEFAULT_CONFIG = {"remote_filter": "", "root": "", "base_branch": "auto",
                   "env_branches": "development,uat", "ignore_branches": "",  # shown as "has this reached ..."
                   # merges: always = ask before every push; conflicts = only if there were any;
                   # risky = only if a resolution looks doubtful. The base branch always asks.
-                  "merge_review": "always", "merge_ai": False}  # merge_ai sends code to the AI
+                  "merge_review": "always", "merge_ai": False,  # merge_ai sends code to the AI
+                  "merge_parallel": 3}  # services merged at the same time; one service never runs two
 # analysis agents. "api" is any OpenAI-compatible HTTP endpoint; the rest are
 # command-line tools. argv templates take {dir}/{prompt}; stdin agents get the
 # (multi-line) prompt piped in, argv agents get it flattened to one line
@@ -1622,9 +1623,10 @@ def _analyze_job(body, lock):
 # edits the conflicted files there itself; an API is given one conflict block at a time.
 # Either way only the conflicted files are taken over, and git does the commit and push.
 
-MERGE = {"state": "idle"}  # idle | working | review | pushing | done | failed
+# Several services can merge at once, up to merge_parallel. A service has one worktree, so its
+# next merge waits until the current one is pushed or dropped, also while that one is in review.
+MERGES = {}  # id -> job, oldest first; state: queued | working | review | pushing | done | failed
 _merge_guard = threading.Lock()
-_MERGE_WT = os.path.join(HERE, "merge-worktree")
 _RESOLUTIONS = os.path.join(HERE, "merge_resolutions.json")
 MAX_AI_CONFLICT_LINES = 400
 # 37 characters instead of git's 7, so a "=======" that is part of a file is not a marker
@@ -1640,11 +1642,55 @@ def _must(repo, *args, timeout=120):
     return out
 
 
-def _drop_worktree(repo):
-    if os.path.exists(_MERGE_WT):
-        git(repo, "worktree", "remove", "--force", "--force", _MERGE_WT)
-        shutil.rmtree(_MERGE_WT, ignore_errors=True)  # left over from another repo or a crash
+def _drop_worktree(repo, wt):
+    if os.path.exists(wt):
+        git(repo, "worktree", "remove", "--force", "--force", wt)
+        shutil.rmtree(wt, ignore_errors=True)  # left over from a crash
     git(repo, "worktree", "prune")
+
+
+def _merging():
+    return any(j["state"] in ("working", "pushing") for j in list(MERGES.values()))
+
+
+def _merge_by(body):
+    i = body.get("id")
+    return (MERGES.get(i) if isinstance(i, str) else None) or {"state": "idle", "id": None}
+
+
+def _merge_pump():
+    """Start every waiting merge that may run now. Approved merges go first: they free a service."""
+    try:
+        limit = min(8, max(1, int(load_config().get("merge_parallel"))))
+    except (TypeError, ValueError):
+        limit = DEFAULT_CONFIG["merge_parallel"]
+    with _merge_guard:
+        jobs = list(MERGES.values())
+        free = limit - sum(j["state"] in ("working", "pushing") for j in jobs)
+        held = {j["repo"] for j in jobs if j["state"] in ("working", "review", "pushing") or "_texts" in j}
+        for j in sorted((j for j in jobs if j["state"] == "queued"), key=lambda j: "_texts" not in j):
+            approved = "_texts" in j
+            if not approved and j["repo"] in held:
+                j["detail"] = "waiting for the other merge in this service"
+                continue
+            held.add(j["repo"])
+            if free <= 0:
+                j["detail"] = f"waiting: {limit} merge(s) at a time (see Settings)"
+                continue
+            free -= 1
+            j.update(state="pushing" if approved else "working", detail="starting")
+            threading.Thread(target=_merge_run, args=(j,), daemon=True).start()
+
+
+def _merge_run(job):
+    try:
+        texts = job.pop("_texts", None)
+        if texts is None:
+            _merge_job(job, job["_repo"], job["_base"])
+        else:
+            _merge_push(job, job["_repo"], texts)
+    finally:
+        _merge_pump()
 
 
 def merge_targets(repo):
@@ -1814,7 +1860,7 @@ def _open_editor(path):
 
 def edit_merge(body, resolve):
     """Open one conflicted file in the code editor, or (resolve) take over what was saved there."""
-    job, texts, n = MERGE, body.get("texts"), body.get("file")
+    job, texts, n = _merge_by(body), body.get("texts"), body.get("file")
     with _merge_guard:
         if job["state"] != "review" or body.get("id") != job["id"]:
             return "this merge is no longer waiting for review"
@@ -1828,7 +1874,7 @@ def edit_merge(body, resolve):
                 if isinstance(x, str) and x != h["text"]:
                     h.update(text=x, by="you", why="", warnings=_warnings(h, x))
         f = files[n]
-        path = os.path.join(_MERGE_WT, f["path"])
+        path = os.path.join(job["_wt"], f["path"])
         try:
             if not resolve:
                 with open(path, "w", encoding="utf-8", newline="") as out:
@@ -1837,7 +1883,7 @@ def edit_merge(body, resolve):
                                          f">>>>>>> {job['source']} (incoming)\n" for h in f["hunks"]]))
                 _open_editor(path)
                 return ""
-            got = _read_back(f, _MERGE_WT)
+            got = _read_back(f, job["_wt"])
         except OSError as e:
             return f"could not open the file: {e}"
         if got is None:
@@ -2053,9 +2099,10 @@ def _commit_or_fix(job, wt, msg):
 
 def _merge_job(job, repo, base):
     try:
-        cfg, wt = load_config(), _MERGE_WT
+        cfg, wt = load_config(), job["_wt"]
+        os.makedirs(os.path.dirname(wt), exist_ok=True)
         src, dst = (f"refs/remotes/origin/{job[k]}" for k in ("source", "target"))
-        _drop_worktree(repo)
+        _drop_worktree(repo, wt)
         job["detail"] = "fetching"
         _must(repo, "fetch", "--quiet", "origin",
               *(f"+refs/heads/{job[k]}:refs/remotes/origin/{job[k]}" for k in ("source", "target")), timeout=180)
@@ -2063,7 +2110,7 @@ def _merge_job(job, repo, base):
             raise RuntimeError(f"{job['source']} is already in {job['target']}")
         job["detail"] = "merging"
         _must(repo, "worktree", "add", "--quiet", "--detach", wt, dst, timeout=600)
-        attrs = os.path.join(HERE, "merge-attributes")
+        attrs = wt + ".attributes"  # one per service: a parallel merge must not see it half written
         with open(attrs, "w", encoding="utf-8") as f:
             f.write("* conflict-marker-size=37\n")
         rc, out, err = git(wt, "-c", f"core.attributesFile={attrs}", "-c", "merge.conflictStyle=diff3",
@@ -2124,13 +2171,13 @@ def _merge_job(job, repo, base):
 
 
 def _merge_failed(job, repo, e):
-    _drop_worktree(repo)
+    _drop_worktree(repo, job["_wt"])
     job.update(state="failed", error=str(e)[:2000])
 
 
 def _merge_push(job, repo, texts):
     try:
-        wt, names = _MERGE_WT, [f["path"] for f in job["files"]]
+        wt, names = job["_wt"], [f["path"] for f in job["files"]]
         if not job.get("_committed"):  # else: approved again after the AI fixed a hook's complaint
             for f, t in zip(job["files"], texts):
                 with open(os.path.join(wt, f["path"]), "w", encoding="utf-8", newline="") as out:
@@ -2161,7 +2208,7 @@ def _merge_push(job, repo, texts):
         if git(wt, "merge-base", "--is-ancestor", "HEAD", ref)[0] != 0:
             raise RuntimeError(f"the push finished but origin/{job['target']} does not contain the merge")
         job["commit"] = git(wt, "rev-parse", "--short", "HEAD")[1]
-        _drop_worktree(repo)
+        _drop_worktree(repo, wt)
         job.update(state="done", detail="")
     except Exception as e:  # noqa: BLE001
         _merge_failed(job, repo, e)
@@ -2173,8 +2220,7 @@ def _merge_push(job, repo, texts):
 
 
 def start_merge(body):
-    """Validate and start; returns an error message or ''."""
-    global MERGE
+    """Validate and put in line; returns an error message or ''."""
     name, source, target = (body.get(k) for k in ("repo", "source", "target"))
     if not all(isinstance(x, str) and x for x in (name, source, target)):
         return "repo, source and target are required"
@@ -2193,17 +2239,23 @@ def start_merge(body):
     if git(repo, "remote", "get-url", "origin")[0] != 0:
         return "this repo has no origin remote"
     with _merge_guard:
-        if MERGE["state"] in ("working", "review", "pushing"):
-            return "another merge is still open"
-        MERGE = job = {"state": "working", "id": os.urandom(8).hex(), "repo": name, "source": source,
-                       "target": target, "detail": "", "files": [], "_repo": repo, "_base": base}
-    threading.Thread(target=_merge_job, args=(job, repo, base), daemon=True).start()
+        ended = [j["id"] for j in MERGES.values() if j["state"] in ("done", "failed")]
+        if any((j["repo"], j["source"], j["target"]) == (name, source, target)
+               for j in MERGES.values() if j["id"] not in ended):
+            return f"{name}: {source} into {target} is already in the list"
+        for i in ended[:-10]:
+            del MERGES[i]
+        job = {"state": "queued", "id": os.urandom(8).hex(), "repo": name, "source": source,
+               "target": target, "detail": "", "files": [], "_repo": repo, "_base": base,
+               "_wt": os.path.join(HERE, "merge-worktrees", name)}
+        MERGES[job["id"]] = job
+    _merge_pump()
     return ""
 
 
 def approve_merge(body):
     """Push exactly the texts the reviewer had on screen; returns an error message or ''."""
-    job, texts = MERGE, body.get("texts")
+    job, texts = _merge_by(body), body.get("texts")
     if job["state"] != "review" or body.get("id") != job["id"]:
         return "this merge is no longer waiting for review"
     files = job["files"]
@@ -2221,34 +2273,44 @@ def approve_merge(body):
     with _merge_guard:
         if job["state"] != "review":
             return "this merge is no longer waiting for review"
-        job["state"] = "pushing"
-    if files:  # the same conflict comes back on the next environment: don't ask twice
-        saved = _saved_resolutions()
-        for f, t in zip(files, texts):
-            for h, x in zip(f["hunks"], t):
-                k = _conflict_key(f["path"], h)
-                saved.pop(k, None)
-                saved[k] = x
-        _atomic_write(_RESOLUTIONS, json.dumps(dict(list(saved.items())[-500:])))
-    threading.Thread(target=_merge_push, args=(job, job["_repo"], texts), daemon=True).start()
+        if files:  # the same conflict comes back on the next environment: don't ask twice
+            saved = _saved_resolutions()
+            for f, t in zip(files, texts):
+                for h, x in zip(f["hunks"], t):
+                    k = _conflict_key(f["path"], h)
+                    saved.pop(k, None)
+                    saved[k] = x
+            _atomic_write(_RESOLUTIONS, json.dumps(dict(list(saved.items())[-500:])))
+        job["_texts"] = texts
+        job["state"] = "queued"
+    _merge_pump()
     return ""
 
 
-def cancel_merge():
+def cancel_merge(body):
     with _merge_guard:
-        job = MERGE
+        job = _merge_by(body)
         if job["state"] == "working":
             job["_cancel"] = True  # stops a CLI agent, or is noticed at the next conflict
-        elif job["state"] == "review":
-            job["state"] = "pushing"  # nobody else may touch the worktree now
-        else:
             return
-    if job["state"] == "pushing":
-        _merge_failed(job, job["_repo"], "cancelled - nothing was pushed")
+        if job["state"] == "queued" and "_texts" not in job:  # not started: the worktree is another merge's
+            job.update(state="failed", error="cancelled - nothing was pushed")
+            return
+        if job["state"] not in ("review", "queued"):
+            return
+        job["state"] = "pushing"  # nobody else may touch the worktree now
+        job.pop("_texts", None)
+    _merge_failed(job, job["_repo"], "cancelled - nothing was pushed")
+    _merge_pump()
 
 
-def public_merge():
-    job = {k: v for k, v in MERGE.items() if k[0] != "_"}
+def public_merges():
+    keys = ("id", "repo", "source", "target", "state", "detail", "rev", "commit")
+    return {"jobs": [{k: j.get(k) for k in keys} for j in list(MERGES.values())]}
+
+
+def public_merge(i):
+    job = {k: v for k, v in dict(_merge_by({"id": i})).items() if k[0] != "_"}
     if job["state"] != "review":
         job.pop("diff", None)
         job.pop("fix", None)
@@ -2314,6 +2376,7 @@ def _free_port():
 
 # ---- self-update from GitHub releases ----
 
+_SEEN_RELEASE = os.path.join(HERE, "seen_release")  # the last version whose notes were shown
 _update_ready = False  # set once a verified download waits beside the exe
 
 
@@ -2329,6 +2392,7 @@ def check_update():
         rel = json.load(r)
     asset = next((a for a in rel.get("assets") or [] if a.get("name") == "WorkTracker.exe"), None)
     return {"current": VERSION, "latest": rel.get("tag_name"), "page": rel.get("html_url"),
+            "notes": str(rel.get("body") or "")[:20000],
             "newer": _ver(rel.get("tag_name")) > _ver(VERSION), "asset": asset,
             "can_install": bool(os.name == "nt" and getattr(sys, "frozen", False)
                                 and asset and asset.get("digest"))}
@@ -2432,7 +2496,7 @@ def _log_exit(why):
 
 
 def _quit():
-    while _analyze_running:  # let a running analysis finish and save
+    while _analyze_running or _merging():  # let a running analysis or merge finish and save
         time.sleep(2)
     _log_exit("window closed")
     apply_update()
@@ -2522,7 +2586,7 @@ def serve(port=8420):
         while True:
             time.sleep(10)
             if time.time() - _last_alive > 90 and not _analyze_running \
-                    and MERGE["state"] not in ("working", "pushing") and not _window_open():
+                    and not _merging() and not _window_open():
                 _log_exit("no heartbeat from the dashboard")
                 print("dashboard closed — exiting", flush=True)
                 apply_update()
@@ -2581,8 +2645,10 @@ def serve(port=8420):
                 import urllib.parse
                 q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
                 self._reply(200, {"remotes": remotes_in((q.get("path") or [load_config().get("root") or ""])[0])})
+            elif self.path.startswith("/api/merge?id="):
+                self._reply(200, public_merge(self.path.split("=", 1)[1]))
             elif self.path.startswith("/api/merge"):
-                self._reply(200, public_merge())
+                self._reply(200, public_merges())
             elif self.path.startswith("/api/activity"):
                 self._reply(200, activity())
             elif self.path.startswith("/api/progress"):
@@ -2600,6 +2666,10 @@ def serve(port=8420):
                         raise OSError("disabled")
                     u = check_update()
                     u.pop("asset")
+                    u["seen"] = ""
+                    if os.path.exists(_SEEN_RELEASE):
+                        with open(_SEEN_RELEASE, encoding="utf-8") as f:
+                            u["seen"] = f.read().strip()
                 except (OSError, ValueError):  # offline, rate limited, no release yet
                     u = {"current": VERSION}
                 self._reply(200, u)
@@ -2674,8 +2744,16 @@ def serve(port=8420):
                     except (OSError, ValueError) as e:
                         self._reply(200, {"ok": False, "error": str(e)})
                 elif self.path == "/api/restart":
+                    if any(j["state"] not in ("done", "failed") for j in list(MERGES.values())):
+                        self._reply(200, {"ok": False, "error": "Finish or cancel the open merges first"})
+                        return
                     ok = restart_app(self.server.server_address[1])
                     self._reply(200, {"ok": ok})
+                elif self.path == "/api/release-seen":
+                    v = str(body.get("version") or "")
+                    if re.fullmatch(r"v?[\d.]{1,20}", v):
+                        _atomic_write(_SEEN_RELEASE, v)
+                    self._reply(200, {"ok": True})
                 elif self.path in ("/api/merge", "/api/merge/approve"):
                     err = (start_merge if self.path == "/api/merge" else approve_merge)(body)
                     self._reply(200, {"ok": not err, "error": err})
@@ -2683,7 +2761,7 @@ def serve(port=8420):
                     err = edit_merge(body, self.path.endswith("resolve"))
                     self._reply(200, {"ok": not err, "error": err})
                 elif self.path == "/api/merge/cancel":
-                    cancel_merge()
+                    cancel_merge(body)
                     self._reply(200, {"ok": True})
                 elif self.path == "/api/test-agent":
                     ok, text = test_agent(load_config())
@@ -2703,6 +2781,8 @@ def serve(port=8420):
                         cfg["source"] = body["source"]
                     if body.get("merge_review") in ("always", "conflicts", "risky"):
                         cfg["merge_review"] = body["merge_review"]
+                    if type(body.get("merge_parallel")) is int and 1 <= body["merge_parallel"] <= 8:
+                        cfg["merge_parallel"] = body["merge_parallel"]
                     if isinstance(body.get("merge_ai"), bool):
                         cfg["merge_ai"] = body["merge_ai"]
                     if isinstance(body.get("base_branch"), str):
@@ -2727,6 +2807,7 @@ def serve(port=8420):
                                 os.remove(os.path.join(HERE, fn))
                             except OSError:
                                 pass
+                    _merge_pump()  # a higher limit may let a waiting merge start
                     self._reply(200, {"ok": True, "config": cfg})
                 elif self.path == "/api/analyze":
                     # acquire BEFORE acknowledging: two concurrent requests

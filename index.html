@@ -18,6 +18,7 @@
   <button class="nav" data-page="repo" aria-pressed="false">Repository</button>
   <button class="nav" data-page="settings" aria-pressed="false">Settings</button>
   <div class="sidefoot"><span id="liveDot" class="livedot off"></span><span id="liveTxt"></span><span id="ver"></span></div>
+  <button class="nav" id="mgNav" style="display:none"></button>
   <button class="nav" id="updBtn">Check for updates</button>
 </nav>
 <main class="main">
@@ -141,6 +142,9 @@
     <label style="display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap">Ask me before pushing a merge
       <select id="cfgMergeReview" style="background:var(--card);border:1px solid var(--line);border-radius:8px;color:var(--fg);font:inherit;font-size:.85rem;padding:8px 10px"><option value="always">Always</option><option value="conflicts">Only if there were conflicts</option><option value="risky">Only if a resolution looks doubtful</option></select>
       Merges into the base branch always ask.</label>
+    <label style="display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap">Services merged at the same time
+      <input id="cfgMergeParallel" type="number" min="1" max="8" style="width:4.5em;background:var(--card);border:1px solid var(--line);border-radius:8px;color:var(--fg);font:inherit;font-size:.85rem;padding:8px 10px">
+      Lower it if the computer gets slow. Merges in the same service always wait for each other.</label>
   </div>
   <div id="cfgMsg" style="font-size:.8rem;color:var(--muted);margin-top:8px"></div>
 </div>
@@ -150,6 +154,7 @@
 </div>
 
 <dialog id="actDlg"><div style="display:flex;justify-content:space-between;align-items:center"><b>Background tasks</b><button id="actClose" class="miniBtn">✕ Close</button></div><div id="actBody">Loading…</div></dialog>
-<dialog id="mergeDlg" aria-labelledby="mgTitle"><div style="display:flex;justify-content:space-between;align-items:center"><b id="mgTitle">Merge</b><button id="mgClose" class="miniBtn">✕ Close</button></div><div class="more">Merges the whole branch as pushed to origin, including other people's commits on it.</div><div id="mgList"></div><div id="mgJob"></div></dialog>
+<dialog id="mergeDlg" aria-labelledby="mgTitle"><div style="display:flex;justify-content:space-between;align-items:center"><b id="mgTitle">Merge</b><button id="mgClose" class="miniBtn">✕ Close</button></div><div class="more">Merges the whole branch as pushed to origin, including other people's commits on it.</div><div id="mgList"></div><div id="mgStartErr" class="err" role="alert"></div><div id="mgJobs"></div><div id="mgJob"></div></dialog>
+<dialog id="relDlg" aria-labelledby="relTitle"><b id="relTitle"></b><div id="relNotes"></div><div style="display:flex;gap:8px;flex-wrap:wrap"><button id="relGo" class="miniBtn"></button><button id="relClose" class="miniBtn"></button></div></dialog>
 <script src="work_status.js"></script>
 <script src="app.js"></script>
