@@ -266,6 +266,54 @@ subprocess.run(["git", "-C", origin, "update-ref", "refs/heads/uat", other], che
 assert not approve(j, [["import re\nimport json\n"]])
 assert settle()["state"] == "failed" and remote("uat") == other
 
+# commit hooks: a reformatting hook is retried; a real complaint goes to the AI, and its fix to the review
+def hook_branch(name, text):
+    g("checkout", "-qb", name, "production"); put("hook.txt", text, name)
+    g("push", "-q", "origin", name); g("checkout", "-q", "production")
+def pushed(name="uat:hook.txt"):
+    return subprocess.run(["git", "-C", origin, "show", name], capture_output=True, text=True).stdout
+hook_branch("raw", "raw\n"); hook_branch("bad", "raw\nbad\nend\n")
+pre = os.path.join(m, ".git", "hooks", "pre-commit")
+os.makedirs(os.path.dirname(pre), exist_ok=True)
+with open(pre, "w", newline="\n") as f:
+    f.write('#!/bin/sh\n[ -f hook.txt ] || exit 0\n'
+            'if grep -q raw hook.txt; then sed "s/raw/neat/" hook.txt > .tmp-hook; cat .tmp-hook > hook.txt; rm .tmp-hook; exit 1; fi\n'
+            'if grep -q bad hook.txt; then echo "hook.txt:2:1: E1 bad line"; exit 1; fi\n')
+os.chmod(pre, 0o755)
+fresh(); mcfg.update(merge_ai=False)
+j = merge("raw", "uat")
+with open(os.path.join(t._MERGE_WT, "gone.txt"), "w") as f:
+    f.write("stray edit")
+assert not approve(j, [])
+j = settle()
+assert j["state"] == "done" and j["hooked"] == ["hook.txt"] and pushed() == "neat\n", j
+assert pushed("uat:gone.txt") == "changed\n"  # the retry stages the hook's edits, not stray ones
+fresh(); before = remote("uat")
+assert not approve(merge("bad", "uat"), [])
+j = settle()
+assert j["state"] == "failed" and "E1 bad line" in j["error"] and remote("uat") == before, j
+def fix_api(cfg, prompt, timeout=0):
+    tok = re.search(r"(@@\w{8})OLD", prompt).group(1)
+    assert "E1 bad line" in prompt and "neat\nbad" in prompt, prompt
+    return f"SURE: yes\n{tok}OLD\nbad\n{tok}NEW\n{fix[0]}\n{tok}END"
+t.call_api, fix = fix_api, ["good"]
+mcfg.update(merge_ai=True, merge_review="always")
+assert not approve(merge("bad", "uat"), [])
+j = settle()
+assert j["state"] == "review" and "\n-bad\n+good\n" in j["fix"] and "-raw" not in j["fix"] and remote("uat") == before, j
+assert not approve(j, []) and settle()["state"] == "done" and pushed() == "neat\ngood\nend\n"
+for text, state in (("good", "done"), ("good  # noqa", "review"), ("bad again", "failed")):
+    fresh(); fix[0] = text; mcfg["merge_review"] = "risky"
+    j = merge("bad", "uat")
+    assert j["state"] == state, (text, j)
+    t.cancel_merge()
+fresh()  # a CLI agent: its edits to other files are dropped
+hcli = "import sys; sys.stdin.read(); s = open('hook.txt').read(); open('hook.txt', 'w', newline='').write(s.replace('bad', 'good')); open('gone.txt', 'w').write('oops'); print('DONE')"
+mcfg.update(agent="fake", custom_agents={"fake": {"argv": ["x"], "edit_argv": [sys.executable, "-c", hcli], "stdin": True}})
+j = merge("bad", "uat")
+assert j["state"] == "done" and pushed() == "neat\ngood\nend\n" and pushed("uat:gone.txt") == "changed\n", j
+os.remove(pre); mcfg.update(agent="api", merge_review="always"); t.call_api = fake_api
+
 # a CLI agent edits the files itself; edits outside the conflict or in other files are shown, not hidden
 cli = os.path.join(tmp, "cli.py")
 with open(cli, "w") as f:

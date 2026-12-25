@@ -699,12 +699,12 @@ function mgTexts(){
 function mgShow(){
   const j=mgJob,el=$("#mgJob"),name=esc((j.repo||"")+": "+(j.source||"")+" → "+(j.target||""));
   if(j.state==="working"||j.state==="pushing")el.innerHTML='<div><b>'+name+'</b> — '+esc(j.detail||j.state)+'…</div>'+(j.state==="working"?'<button class="miniBtn mgCancel">Cancel</button>':"");
-  else if(j.state==="failed")el.innerHTML='<div class="err"><b>'+name+'</b> — '+esc(j.error||"failed")+'</div>';
-  else if(j.state==="done")el.innerHTML='<div><span class="chip mergedchip">pushed ✓</span> <b>'+name+'</b> — commit '+esc(j.commit||"")+' is on origin/'+esc(j.target)+'</div>';
+  else if(j.state==="failed")el.innerHTML='<div class="err" style="white-space:pre-wrap;overflow-wrap:anywhere"><b>'+name+'</b> — '+esc(j.error||"failed")+'</div>';
+  else if(j.state==="done")el.innerHTML='<div><span class="chip mergedchip">pushed ✓</span> <b>'+name+'</b> — commit '+esc(j.commit||"")+' is on origin/'+esc(j.target)+'</div>'+((j.hooked||[]).length?'<div>Your commit hooks also changed: '+esc(j.hooked.join(", "))+'</div>':"");
   else if(j.state==="review")el.innerHTML='<div><b>'+name+'</b> — nothing is pushed until you approve.</div>'+
     (j.note?'<div class="err">'+esc(j.note)+'</div>':"")+
-    (j.files.length?j.files.map((f,n)=>'<h4>'+esc(f.path)+' <button class="miniBtn mgEdit" data-f="'+n+'" title="Opens this file with its open conflicts marked">Open in editor</button> <button class="miniBtn mgResolve" data-f="'+n+'" title="After saving in the editor: use that version here">Resolve from editor</button></h4>'+(f.problem?'<div class="err">'+esc(f.problem)+'</div>':"")+f.hunks.map((h,i)=>mgHunk(h,n,i)).join("")).join(""):'<div>No conflicts.</div>')+
-    '<h4>Everything git merged by itself</h4><pre>'+esc(j.stat||"nothing")+'</pre>'+mgDiff(j.diff)+''+
+    (j.files.length?j.files.map((f,n)=>'<h4>'+esc(f.path)+' <button class="miniBtn mgEdit" data-f="'+n+'" title="Opens this file with its open conflicts marked">Open in editor</button> <button class="miniBtn mgResolve" data-f="'+n+'" title="After saving in the editor: use that version here">Resolve from editor</button></h4>'+(f.problem?'<div class="err">'+esc(f.problem)+'</div>':"")+f.hunks.map((h,i)=>mgHunk(h,n,i)).join("")).join(""):j.fix?'<h4>A commit hook blocked this merge. The AI made this fix and the hooks now pass:</h4>'+mgDiff(j.fix).replaceAll("<details>","<details open>"):'<div>No conflicts.</div>')+
+    '<h4>'+(j.fix?"The whole merge":"Everything git merged by itself")+'</h4><pre>'+esc(j.stat||"nothing")+'</pre>'+mgDiff(j.diff)+''+
     '<div id="mgErr" class="err" role="alert"></div><div><button id="mgApprove" class="miniBtn">Approve and push to origin/'+esc(j.target)+'</button> <button class="miniBtn mgCancel">Reject</button></div>';
   else el.innerHTML="";
 }
