@@ -25,7 +25,7 @@ import ast, json, os, re, shutil, subprocess, sys, time, glob, threading
 import encodings.idna, hashlib, http.server, shutil, socket, socketserver, traceback
 import urllib.error, urllib.parse, urllib.request, webbrowser
 
-VERSION = "1.7.0"  # bump, then publish a release tagged v<VERSION>
+VERSION = "1.7.1"  # bump, then publish a release tagged v<VERSION>
 REPO = "Rajibsigdel12345/work-tracker"
 
 FROZEN = getattr(sys, "frozen", False)  # built into an exe by PyInstaller
@@ -259,6 +259,8 @@ API_TOKEN = os.urandom(16).hex()
 
 
 _GIT_ENV = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+# no .pre-commit-config.yaml on any branch: no checks to run, but pre-commit would refuse every commit
+_GIT_ENV["PRE_COMMIT_ALLOW_NO_CONFIG"] = "1"
 
 
 def git(repo, *args, timeout=120):
@@ -1980,9 +1982,27 @@ def _merge_ai(cfg):
                    else "this AI has no edit_argv, so it cannot edit files")
 
 
+def _borrow_hook_config(repo, wt):
+    """Neither merged branch has a pre-commit config: use the one from another long-lived branch of
+    this repo, so the checks still run. The files stay untracked, so they are never committed."""
+    if os.path.exists(os.path.join(wt, ".pre-commit-config.yaml")):
+        return
+    for b in merge_targets(repo)[0]:
+        ref = f"refs/remotes/origin/{b}"
+        if git(repo, "cat-file", "-e", f"{ref}:.pre-commit-config.yaml")[0] != 0:
+            continue
+        for n in (".pre-commit-config.yaml", ".flake8"):  # flake8's own rules go with it
+            rc, text, _ = git(repo, "show", f"{ref}:{n}")
+            if rc == 0 and not os.path.exists(os.path.join(wt, n)):
+                with open(os.path.join(wt, n), "w", encoding="utf-8", newline="\n") as f:
+                    f.write(text + "\n")
+        return
+
+
 def _merge_commit(job, wt, msg):
     """Commit; when a hook fixed files and stopped the commit (pre-commit with black, isort, ...),
     stage its changes and try again. Returns the hook's complaint if it wants something else."""
+    _borrow_hook_config(job["_repo"], wt)
     for _ in range(4):
         rc, out, err = git(wt, "commit", "--quiet", "-m", msg, timeout=600)
         if rc == 0:

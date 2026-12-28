@@ -316,6 +316,28 @@ j = merge("bad", "uat")
 assert j["state"] == "done" and pushed() == "neat\ngood\nend\n" and pushed("uat:gone.txt") == "changed\n", j
 os.remove(pre); mcfg.update(agent="api", merge_review="always"); t.call_api = fake_api
 
+# pre-commit is installed, but the merged branches have no config for it: nothing to check, so no block
+fresh(); mcfg["merge_review"] = "conflicts"
+with open(pre, "w", newline="\n") as f:
+    f.write('#!/bin/sh\n[ "$PRE_COMMIT_ALLOW_NO_CONFIG" = 1 ] || { echo "No .pre-commit-config.yaml file was found"; exit 1; }\n')
+os.chmod(pre, 0o755)
+j = merge("clean", "uat")
+assert j["state"] == "done", j
+# ... unless another long-lived branch has one: it is used for the check, but never committed
+fresh(); envs, mcfg["env_branches"] = mcfg["env_branches"], "development,uat"
+blob = subprocess.run(["git", "-C", m, "hash-object", "-w", "--stdin"], input=b"repos: []\n", capture_output=True, check=True).stdout.decode().strip()
+tree = subprocess.run(["git", "-C", m, "mktree"], input=f"100644 blob {blob}\t.flake8\n100644 blob {blob}\t.pre-commit-config.yaml\n".encode(),
+                      capture_output=True, check=True).stdout.decode().strip()
+g("update-ref", "refs/remotes/origin/development", g("commit-tree", tree, "-m", "config"))
+with open(pre, "w", newline="\n") as f:
+    f.write('#!/bin/sh\ngrep -q "repos: " .pre-commit-config.yaml && test -f .flake8\n')
+j = merge("clean", "uat")
+assert j["state"] == "done", j
+assert not subprocess.run(["git", "-C", origin, "ls-tree", "--name-only", "uat", ".pre-commit-config.yaml", ".flake8"],
+                          capture_output=True, check=True).stdout
+g("update-ref", "-d", "refs/remotes/origin/development"); mcfg["env_branches"] = envs
+os.remove(pre); mcfg["merge_review"] = "always"
+
 # several services at once: one merge per service, a limit over all, approved pushes first
 import shutil, threading
 m2, origin2 = os.path.join(tmp, "m2"), os.path.join(tmp, "origin2.git")
