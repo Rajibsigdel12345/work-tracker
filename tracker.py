@@ -25,7 +25,7 @@ import ast, json, os, re, shutil, subprocess, sys, time, glob, threading
 import encodings.idna, hashlib, http.server, shutil, socket, socketserver, traceback
 import urllib.error, urllib.parse, urllib.request, webbrowser
 
-VERSION = "1.7.1"  # bump, then publish a release tagged v<VERSION>
+VERSION = "1.8.0"  # bump, then publish a release tagged v<VERSION>
 REPO = "Rajibsigdel12345/work-tracker"
 
 FROZEN = getattr(sys, "frozen", False)  # built into an exe by PyInstaller
@@ -200,14 +200,16 @@ LOCK = os.path.join(HERE, "worker.lock")
 CONFIG = os.path.join(HERE, "config.json")
 HISTORY = os.path.join(HERE, "scan_history.json")
 # remote_filter: "" = every repo found; else comma-separated substrings of the
-# origin URL. base_branch: "auto" = production, else main, else master.
+# origin URL. base_branch: "auto" = production, else main, else master; or your own,
+# comma-separated: work is pending until it is on all of them.
 # agent: "none" = no AI summaries (commit subjects are shown instead).
 DEFAULT_CONFIG = {"remote_filter": "", "root": "", "base_branch": "auto",
                   "agent": "none", "source": "remote",
                   "env_branches": "development,uat", "ignore_branches": "",  # shown as "has this reached ..."
                   # merges: always = ask before every push; conflicts = only if there were any;
-                  # risky = only if a resolution looks doubtful. The base branch always asks.
-                  "merge_review": "always", "merge_ai": False,  # merge_ai sends code to the AI
+                  # risky = only if a resolution looks doubtful. Base branches always ask, unless
+                  # merge_base_auto is on and the merge had no conflicts.
+                  "merge_review": "always", "merge_base_auto": False, "merge_ai": False,  # merge_ai sends code to the AI
                   "merge_parallel": 3}  # services merged at the same time; one service never runs two
 # analysis agents. "api" is any OpenAI-compatible HTTP endpoint; the rest are
 # command-line tools. argv templates take {dir}/{prompt}; stdin agents get the
@@ -243,9 +245,18 @@ def load_config():
 BASE_BRANCHES = ["production", "development", "uat", "main", "master", "develop", "dev",
                  "staging"]  # long-lived, not "feature" branches
 # the workspace can add its own (environment branches, release branches...)
-BASE_BRANCHES += [b.strip() for k in ("env_branches", "ignore_branches")
-                  for b in str(load_config().get(k) or "").split(",")
-                  if b.strip() and b.strip() not in BASE_BRANCHES]
+def _add_long_lived():
+    for k in ("base_branch", "env_branches", "ignore_branches"):
+        for b in _names(k):
+            if b != "auto" and b not in BASE_BRANCHES:
+                BASE_BRANCHES.append(b)
+
+
+def _names(key):
+    return [b.strip() for b in str(load_config().get(key) or "").split(",") if b.strip()]
+
+
+_add_long_lived()
 MAX_ITEMS_PER_REPO = 300  # per author
 MAX_LOG_PER_BRANCH = 150  # repos without a base branch: keep last N
 MAX_BRANCHES = 60         # newest unmerged branches scanned per repo
@@ -334,17 +345,37 @@ def use_remote(repo):
     return git(repo, "remote", "get-url", "origin", timeout=15)[0] == 0
 
 
-def base_ref(repo):
-    """The branch work is measured against: config base_branch, else
-    production / main / master (origin/ first), else the remote's default."""
-    want = str(load_config().get("base_branch") or "auto").strip()
-    names = [want] if want and want != "auto" else ["production", "main", "master"]
-    for b in names:
-        for ref in ((f"origin/{b}",) if use_remote(repo) else (f"origin/{b}", b)):
-            if git(repo, "rev-parse", "--verify", "--quiet", ref + "^{commit}", timeout=15)[0] == 0:
-                return ref
+def _ref(repo, b):
+    """origin/b, or the local b where that counts; None if this repo has no such branch."""
+    return next((r for r in ((f"origin/{b}",) if use_remote(repo) else (f"origin/{b}", b))
+                 if git(repo, "rev-parse", "--verify", "--quiet", r + "^{commit}", timeout=15)[0] == 0), None)
+
+
+def base_refs(repo):
+    """The branches work is measured against: those of config base_branch that this repo has, else
+    the first of production / main / master, else the remote's default. [] = none."""
+    want = _names("base_branch")
+    if want in ([], ["auto"]):
+        refs = [next(filter(None, (_ref(repo, b) for b in ("production", "main", "master"))), None)]
+    else:
+        refs = [_ref(repo, b) for b in dict.fromkeys(want)]
+    refs = [r for r in refs if r]
+    if refs:
+        return refs
     rc, out, _ = git(repo, "symbolic-ref", "--short", "refs/remotes/origin/HEAD", timeout=15)
-    return out if rc == 0 and out else None
+    return [out] if rc == 0 and out else []
+
+
+def _bare(refs):
+    return [re.sub(r"^origin/", "", r) for r in refs]
+
+
+def _common(repo, bases):
+    """Commits whose history is exactly what all the base branches share. [] = they share nothing."""
+    if len(bases) < 2:
+        return bases
+    rc, out, _ = git(repo, "merge-base", "--octopus", "--all", *bases, timeout=60)
+    return out.split() if rc == 0 else []
 
 
 def _short_ref(r):
@@ -356,14 +387,13 @@ def _short_ref(r):
     return n
 
 
-def branches_to_scan(repo, base):
-    """Every branch that still has commits outside the base, newest first.
+def branches_to_scan(repo, common):
+    """Every branch that still has commits outside a base branch, newest first.
     Returns (branches, refs_error): a failed enumeration must not look like
     "this repo has no branches"."""
     args = ["for-each-ref", "--sort=-committerdate", "--format=%(refname)",
             "refs/remotes/origin"] + ([] if use_remote(repo) else ["refs/heads"])
-    if base:
-        args.insert(1, f"--no-merged={base}")
+    args[1:1] = [f"--no-merged={c}" for c in common]
     rc, refs, err = git(repo, *args, timeout=30)
     if rc != 0:
         return [], (err or f"rc={rc}")[:200]
@@ -372,7 +402,7 @@ def branches_to_scan(repo, base):
         n = _short_ref(r)
         if n not in names and n != "origin/HEAD":
             names.append(n)
-    if not base:  # nothing to compare against: just the checked-out branch
+    if not common:  # nothing to compare against: just the checked-out branch
         rc, cur, _ = git(repo, "branch", "--show-current", timeout=15)
         names = [cur] if rc == 0 and cur else []
     return names[:MAX_BRANCHES], None
@@ -397,24 +427,23 @@ def _log_unmerged(repo, base, br, rec):
     return git(repo, "log", *fmt, f"{base}..{br}", timeout=120)[:2]
 
 
-def _landed(repo, base, commits, rec):
-    """Mark each pending commit with the environment branches it has already reached
-    (merged, or cherry-picked there). commits is {full sha: item}; returns the
-    environment branches this repo has."""
+def _landed(repo, bases, common, commits, rec):
+    """Mark each pending commit with the environment and base branches it has already
+    reached (merged, or cherry-picked there). commits is {full sha: item}; returns the
+    environment and base branches this repo has."""
     envs = []
-    for env in str(load_config().get("env_branches") or "").split(","):
-        env = env.strip()
-        if not env:
+    last = _bare(bases)
+    for env in dict.fromkeys([e for e in _names("env_branches") if e not in last] + last):
+        ref = _ref(repo, env)
+        if not ref:
             continue
-        refs = (f"origin/{env}",) if use_remote(repo) else (f"origin/{env}", env)
-        ref = next((r for r in refs if git(repo, "rev-parse", "--verify", "--quiet",
-                                           r + "^{commit}", timeout=15)[0] == 0), None)
-        if not ref or ref == base:
+        if bases == [ref]:  # the only base: nothing pending is there
+            envs.append(env)
             continue
         try:
             rc, out, _ = git(repo, "log", "--no-merges", "--format=%H\x1f%ae\x1f%ad\x1f%s",
                              "--date=format:%Y-%m-%d %H:%M",
-                             f"{base}..{ref}" if base else ref, timeout=60)
+                             ref, *("^" + c for c in common), timeout=60)
             if rc != 0:
                 rec["partial"] = True
                 continue
@@ -443,6 +472,23 @@ def _landed(repo, base, commits, rec):
     return envs
 
 
+def _behind(repo, rec):
+    """{branch: environment branches it has not reached} for branches already on every base branch.
+    Their commits are no longer pending, so _landed never looks at them."""
+    out = {}
+    for env in rec["envs"]:
+        try:
+            late = git(repo, "for-each-ref", f"--no-merged=origin/{env}", "--format=%(refname:lstrip=3)",
+                       "refs/remotes/origin", timeout=60)[1].splitlines()
+            for b in rec["merged_branches"]:
+                # "+" = a commit without a cherry-picked copy there
+                if b in late and re.search(r"^\+", git(repo, "cherry", f"origin/{env}", f"origin/{b}", timeout=60)[1], re.M):
+                    out.setdefault(b, []).append(env)
+        except subprocess.TimeoutExpired:
+            rec["partial"] = True
+    return out
+
+
 def _scan_key(repo, rec):
     """Fingerprint of everything a repo's commit lists are built from. Unchanged
     key = the previous lists still hold. None = can't tell, so scan."""
@@ -458,14 +504,14 @@ def _scan_key(repo, rec):
         + [refs]).encode("utf-8", "replace")).hexdigest()
 
 
-_REUSED = ("has_production", "base", "items", "envs", "truncated", "merged_branches",
-           "merged_recent", "scan_key")
+_REUSED = ("has_production", "base", "bases", "items", "envs", "truncated", "merged_branches",
+           "merged_recent", "behind", "scan_key")
 
 
 def scan_repo(info, fetch=False, prev=None):
     repo, name = info["path"], info["repo"]
     rec = {"name": name, "path": repo, "branch": "", "dirty": False,
-           "dirty_count": 0, "stash": 0, "has_production": False, "base": "",
+           "dirty_count": 0, "stash": 0, "has_production": False, "base": "", "bases": [],
            "me_email": "", "items": [], "error": None, "fetch_error": None,
            "refs_error": None, "failed_branches": []}
     try:
@@ -498,22 +544,29 @@ def scan_repo(info, fetch=False, prev=None):
         if key and prev and prev.get("scan_key") == key and all(k in prev for k in _REUSED):
             rec.update({k: prev[k] for k in _REUSED})
             return rec
-        base = base_ref(repo)  # None = genuinely no base branch (normal for new repos)
-        rec["has_production"] = bool(base)  # key kept: the dashboard reads it
-        rec["base"] = re.sub(r"^origin/", "", base) if base else ""
+        bases = base_refs(repo)  # [] = genuinely no base branch (normal for new repos)
+        common = _common(repo, bases) or bases[:1]
+        rec["has_production"] = bool(bases)  # key kept: the dashboard reads it
+        rec["bases"] = _bare(bases)
+        rec["base"] = (rec["bases"] or [""])[0]
         commits = {}  # sha -> item
-        branch_list, refs_err = branches_to_scan(repo, base)
+        branch_list, refs_err = branches_to_scan(repo, common)
         if refs_err:
             rec["refs_error"] = refs_err
         for br in branch_list:
+            lines = []
             try:
-                rc, out = _log_unmerged(repo, base, br, rec)
+                for base in bases or [None]:  # missing from any base branch = still pending
+                    rc, out = _log_unmerged(repo, base, br, rec)
+                    lines += out.splitlines()
+                    if rc != 0:
+                        break
             except subprocess.TimeoutExpired:
-                rc, out = 1, ""
+                rc = 1
             if rc != 0:
                 rec["failed_branches"].append(br)
                 continue
-            for line in out.splitlines():
+            for line in lines:
                 p = line.split("\x1f")
                 if len(p) < 5:
                     continue
@@ -522,30 +575,32 @@ def scan_repo(info, fetch=False, prev=None):
                                                "subject": p[4], "branches": [], "on": []})
                 if br not in it["branches"]:
                     it["branches"].append(br)
+        rec["envs"] = _landed(repo, bases, common, commits, rec)
+        if len(bases) > 1:  # a copy changed while resolving a conflict counts as there
+            commits = {s: it for s, it in commits.items() if not set(rec["bases"]) <= set(it["on"])}
         items, per = [], {}
         for it in sorted(commits.values(), key=lambda x: x["date"], reverse=True):
             per[it["email"]] = per.get(it["email"], 0) + 1
             if per[it["email"]] <= MAX_ITEMS_PER_REPO:  # cap per author, not per repo
                 items.append(it)
-        rec["envs"] = _landed(repo, base, commits, rec)
         rec["truncated"] = len(items) < len(commits)
         rec["items"] = items
         # already-merged work (for the status filter)
         rec["merged_branches"], rec["merged_recent"] = [], []
-        if base:
-            rc_m, mb, _ = git(repo, "for-each-ref", f"--merged={base}", "--count=60",
+        if bases:
+            rc_m, mb, _ = git(repo, "for-each-ref", *(f"--merged={c}" for c in common), "--count=60",
                               "--sort=-committerdate", "--format=%(refname)",
                               "refs/remotes/origin", *([] if use_remote(repo) else ["refs/heads"]), timeout=30)
             if rc_m == 0:
                 for line in mb.splitlines():
                     n = re.sub(r"^origin/", "", _short_ref(line))
                     if (n and n not in BASE_BRANCHES and n != "HEAD"
-                            and n != rec["base"] and n not in rec["merged_branches"]):
+                            and n not in rec["bases"] and n not in rec["merged_branches"]):
                         rec["merged_branches"].append(n)
-            rc2, out2, _ = git(repo, "log", base, "--no-merges", "--format=%h\x1f%ad\x1f%s\x1f%an\x1f%ae",
+            rc2, out2, _ = git(repo, "log", *common, "--no-merges", "--format=%h\x1f%ad\x1f%s\x1f%an\x1f%ae",
                                "--date=format:%Y-%m-%d %H:%M", "-300", timeout=60)
             if rec["me_email"]:  # my own history must not be crowded out by everyone else's
-                rc3, out3, _ = git(repo, "log", base, "--no-merges", f"--author={rec['me_email']}",
+                rc3, out3, _ = git(repo, "log", *common, "--no-merges", f"--author={rec['me_email']}",
                                    "--format=%h\x1f%ad\x1f%s\x1f%an\x1f%ae",
                                    "--date=format:%Y-%m-%d %H:%M", "-100", timeout=60)
                 out2 += "\n" + out3
@@ -560,6 +615,7 @@ def scan_repo(info, fetch=False, prev=None):
                                                  "author": p[3], "email": p[4].lower()})
             if rc_m != 0 or rc2 != 0:
                 rec["partial"] = True
+        rec["behind"] = _behind(repo, rec)
         if key and not (rec.get("partial") or rec["refs_error"] or rec["failed_branches"]):
             rec["scan_key"] = key
     except Exception as e:  # noqa: BLE001
@@ -641,6 +697,7 @@ def _tag_authors(results):
 
 def full_scan(fetch_paths=None):
     t0 = time.time()
+    _add_long_lived()  # Settings may have changed since this process started
     repos = discover_repos()
     old = {}
     if os.path.exists(STATUS):
@@ -750,14 +807,14 @@ def full_scan(fetch_paths=None):
     if kept:
         print(f"kept {kept} old repo record(s) missing from this scan", flush=True)
     me_author = _tag_authors(results)
+    from collections import Counter
     data = {"generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
             # _save() compares these to decide which snapshot wins: second
             # resolution ties would let an older scan overwrite a newer one
             "gen_ns": time.time_ns(), "pid": os.getpid(),
             "author": me_author, "long_lived": BASE_BRANCHES, "repos": results,
             "base_label": (lambda c: max(c, key=c.get) if c else "production")(
-                {b: sum(1 for r in results if r.get("base") == b)
-                 for b in {r.get("base") for r in results if r.get("base")}}),
+                Counter(" + ".join(r.get("bases") or [r["base"]]) for r in results if r.get("base"))),
             # every failure field, not just error: a failed fetch or ref
             # enumeration must be visible in the dashboard's error summary
             "errors": [f"{r['name']}: {r[k]}" for r in results for k in
@@ -1688,7 +1745,7 @@ def _merge_run(job):
     try:
         texts = job.pop("_texts", None)
         if texts is None:
-            _merge_job(job, job["_repo"], job["_base"])
+            _merge_job(job, job["_repo"], job["_bases"])
         else:
             _merge_push(job, job["_repo"], texts)
     finally:
@@ -1696,10 +1753,9 @@ def _merge_run(job):
 
 
 def merge_targets(repo):
-    """(branches a feature may be merged into, the base branch)."""
-    base = re.sub(r"^origin/", "", base_ref(repo) or "")
-    envs = [e.strip() for e in str(load_config().get("env_branches") or "").split(",") if e.strip()]
-    return [b for b in dict.fromkeys(envs + [base]) if b], base
+    """(branches a feature may be merged into, the base branches among them)."""
+    bases = _bare(base_refs(repo))
+    return list(dict.fromkeys(_names("env_branches") + bases)), bases
 
 
 def _syntax_error(path, text):
@@ -2114,10 +2170,10 @@ def _commit_or_fix(job, wt, msg):
     job["fix"] = git(wt, "diff", before, "HEAD")[1][:200000]
     silenced = re.search(r"^\+.*(noqa|type:\s*ignore|nosec|fmt:\s*(off|skip)|pylint:\s*disable|eslint-disable)",
                          job["fix"], re.M | re.I)
-    return bool(cfg.get("merge_review") != "risky" or job["target"] == job["_base"] or not sure or silenced)
+    return bool(cfg.get("merge_review") != "risky" or job["target"] in job["_bases"] or not sure or silenced)
 
 
-def _merge_job(job, repo, base):
+def _merge_job(job, repo, bases):
     try:
         cfg, wt = load_config(), job["_wt"]
         os.makedirs(os.path.dirname(wt), exist_ok=True)
@@ -2180,7 +2236,7 @@ def _merge_job(job, repo, base):
         job["files"] = files
         risky = bool(job.get("note")) or any(f["problem"] or not h["sure"] or h["warnings"] for f in files for h in f["hunks"])
         mode = cfg.get("merge_review")
-        if (job["target"] != base and not risky
+        if ((job["target"] not in bases or (cfg.get("merge_base_auto") is True and not files)) and not risky
                 and (mode == "risky" or (mode == "conflicts" and not files))):
             job["state"] = "pushing"
             _merge_push(job, repo, [[h["text"] for h in f["hunks"]] for f in files])
@@ -2251,7 +2307,7 @@ def start_merge(body):
         repo = ""
     if not repo or not os.path.isdir(repo):
         return "unknown repo - scan first"
-    targets, base = merge_targets(repo)
+    targets, bases = merge_targets(repo)
     if target not in targets:
         return f"{target} is not one of: {', '.join(targets)}"
     if source in BASE_BRANCHES or source in targets:
@@ -2266,11 +2322,129 @@ def start_merge(body):
         for i in ended[:-10]:
             del MERGES[i]
         job = {"state": "queued", "id": os.urandom(8).hex(), "repo": name, "source": source,
-               "target": target, "detail": "", "files": [], "_repo": repo, "_base": base,
+               "target": target, "detail": "", "files": [], "_repo": repo, "_bases": bases,
                "_wt": os.path.join(HERE, "merge-worktrees", name)}
         MERGES[job["id"]] = job
     _merge_pump()
     return ""
+
+
+_DELETED_LOG = os.path.join(HERE, "deleted_branches.log")
+
+
+def _prunable(repo):
+    """(base branches, branches whose tip is on every one of them): deleting those loses no commit."""
+    bases, want = base_refs(repo), _names("base_branch")
+    common = _common(repo, bases)
+    if not common or not all(b.startswith("origin/") for b in bases):
+        return [], []
+    if want not in ([], ["auto"]) and set(want) != set(_bare(bases)):
+        return [], []  # this repo lacks a chosen base branch, so nothing here is on all of them
+    targets = merge_targets(repo)[0]
+    keep = {*BASE_BRANCHES, *targets, "HEAD",
+            *_bare([git(repo, "symbolic-ref", "--short", "refs/remotes/origin/HEAD", timeout=15)[1]])}
+    where = ("refs/remotes/origin", "refs/heads")
+    out = {}
+    for line in _must(repo, "for-each-ref", *(f"--merged={c}" for c in common), "--sort=-committerdate",
+                      "--format=%(refname)%1f%(objectname)%1f%(committerdate:short)%1f%(worktreepath)%1f%(authorname)",
+                      *where).splitlines():
+        ref, sha, date, used, who = line.split("\x1f")
+        name = re.sub(r"^refs/(remotes/origin|heads)/", "", ref)
+        if name in keep or used:  # used = checked out somewhere
+            continue
+        b = out.setdefault(name, {"branch": name, "sha": "", "local": "", "date": date, "who": who, "late": []})
+        b["local" if ref.startswith("refs/heads/") else "sha"] = sha
+    for env in targets:
+        if _ref(repo, env) == f"origin/{env}":
+            for r in _must(repo, "for-each-ref", f"--no-merged=origin/{env}", "--format=%(refname)", *where).splitlines():
+                b = out.get(re.sub(r"^refs/(remotes/origin|heads)/", "", r))
+                if b and env not in b["late"]:
+                    b["late"].append(env)
+    # a tip on a base branch's own line: just created there, or fast-forwarded; git can't tell
+    line = set(_must(repo, "rev-list", "--first-parent", *bases).split())
+    for b in out.values():
+        b["empty"] = (b["sha"] or b["local"]) in line
+    return _bare(bases), list(out.values())
+
+
+def _repo_paths():
+    try:
+        with open(STATUS, encoding="utf-8") as f:
+            return {r["name"]: r["path"] for r in json.load(f)["repos"] if os.path.isdir(r["path"])}
+    except (OSError, ValueError, KeyError):
+        return {}
+
+
+def list_prunable():
+    def one(item):
+        try:
+            bases, branches = _prunable(item[1])
+            return {"repo": item[0], "bases": bases, "branches": branches}
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+            return {"repo": item[0], "bases": [], "branches": [], "error": str(e)[:200]}
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        return list(pool.map(one, _repo_paths().items()))
+
+
+def _prune_repo(name, repo, want):
+    """Delete the wanted branches from origin and from this checkout, checked again after a fetch.
+    want is [{branch, sha, local}] as shown to the user; returns {branch: error or ""}."""
+    res = {}
+    try:
+        _must(repo, "fetch", "--quiet", "--prune", "origin", timeout=180)
+        now = {b["branch"]: b for b in _prunable(repo)[1]}
+        todo = []
+        for w in want:
+            b = now.get(w["branch"])
+            if not b or (b["sha"], b["local"]) != (w["sha"], w["local"]):
+                res[w["branch"]] = "it changed since this list was made; not deleted"
+            elif any(j["repo"] == name and j["source"] == w["branch"] and j["state"] not in ("done", "failed")
+                     for j in list(MERGES.values())):
+                res[w["branch"]] = "it has an open merge; not deleted"
+            else:
+                todo.append(b)
+        for i in range(0, len(todo), 50):  # Windows limits the command line's length
+            part = todo[i:i + 50]
+            err, remote = "", [b for b in part if b["sha"]]
+            if remote:
+                # the lease makes the server refuse if somebody pushed to the branch meanwhile
+                err = git(repo, "push", "--quiet",
+                          *(f"--force-with-lease=refs/heads/{b['branch']}:{b['sha']}" for b in remote),
+                          "origin", *(f":refs/heads/{b['branch']}" for b in remote), timeout=600)[2]
+            for b in part:
+                n = b["branch"]
+                if b["sha"] and git(repo, "rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{n}")[0] == 0:
+                    res[n] = err[-400:] or "origin still has it"
+                    continue
+                res[n] = ""
+                if b["local"]:
+                    rc, _, e = git(repo, "branch", "-D", "--", n)
+                    if rc != 0:
+                        res[n] = "the copy on this computer could not be deleted: " + e[-200:]
+                with open(_DELETED_LOG, "a", encoding="utf-8") as f:
+                    f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}\t{name}\t{n}\t{b['sha'] or b['local']}\n")
+    except (RuntimeError, OSError, subprocess.TimeoutExpired) as e:
+        for w in want:
+            res.setdefault(w["branch"], str(e)[:400])
+    try:
+        _queue(HERE, repo)
+    except OSError:
+        pass
+    return res
+
+
+def prune(body):
+    """body: {"items": [{repo, branch, sha, local}]}; returns [{repo, branch, error}]."""
+    paths, per = _repo_paths(), {}
+    for i in body.get("items") if isinstance(body.get("items"), list) else []:
+        if isinstance(i, dict) and all(isinstance(i.get(k), str) for k in ("repo", "branch", "sha", "local")) \
+                and i["repo"] in paths:
+            per.setdefault(i["repo"], []).append(i)
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        done = pool.map(lambda n: (n, _prune_repo(n, paths[n], per[n])), per)
+        return [{"repo": n, "branch": b, "error": e} for n, res in done for b, e in res.items()]
 
 
 def approve_merge(body):
@@ -2669,6 +2843,8 @@ def serve(port=8420):
                 self._reply(200, public_merge(self.path.split("=", 1)[1]))
             elif self.path.startswith("/api/merge"):
                 self._reply(200, public_merges())
+            elif self.path == "/api/prune":
+                self._reply(200, {"repos": list_prunable()})
             elif self.path.startswith("/api/activity"):
                 self._reply(200, activity())
             elif self.path.startswith("/api/progress"):
@@ -2780,6 +2956,8 @@ def serve(port=8420):
                 elif self.path in ("/api/merge/open", "/api/merge/resolve"):
                     err = edit_merge(body, self.path.endswith("resolve"))
                     self._reply(200, {"ok": not err, "error": err})
+                elif self.path == "/api/prune":
+                    self._reply(200, {"ok": True, "results": prune(body)})
                 elif self.path == "/api/merge/cancel":
                     cancel_merge(body)
                     self._reply(200, {"ok": True})
@@ -2803,8 +2981,9 @@ def serve(port=8420):
                         cfg["merge_review"] = body["merge_review"]
                     if type(body.get("merge_parallel")) is int and 1 <= body["merge_parallel"] <= 8:
                         cfg["merge_parallel"] = body["merge_parallel"]
-                    if isinstance(body.get("merge_ai"), bool):
-                        cfg["merge_ai"] = body["merge_ai"]
+                    for k in ("merge_ai", "merge_base_auto"):
+                        if isinstance(body.get(k), bool):
+                            cfg[k] = body[k]
                     if isinstance(body.get("base_branch"), str):
                         cfg["base_branch"] = body["base_branch"].strip() or "auto"
                     if isinstance(body.get("remote_filter"), str):
@@ -2827,6 +3006,7 @@ def serve(port=8420):
                                 os.remove(os.path.join(HERE, fn))
                             except OSError:
                                 pass
+                    _add_long_lived()
                     _merge_pump()  # a higher limit may let a waiting merge start
                     self._reply(200, {"ok": True, "config": cfg})
                 elif self.path == "/api/analyze":

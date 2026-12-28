@@ -108,7 +108,7 @@ g("checkout", "-q", "uat"); commit("other"); g("cherry-pick", picked)
 t.load_config = lambda: {"source": "local", "base_branch": "auto", "env_branches": "development,uat,nope"}
 rec = t.scan_repo({"path": e, "repo": "envs"})
 on = {i["subject"]: i["on"] for i in rec["items"] if "feature" in i["branches"]}
-assert rec["envs"] == ["development", "uat"], rec
+assert rec["envs"] == ["development", "uat", "production"], rec
 assert on == {"one": ["development"], "two": ["uat"], "three": []}, on
 
 # a cherry-pick changed while resolving a conflict still counts
@@ -125,7 +125,15 @@ g("branch", "extra", "feature")
 second = t.scan_repo(info, prev=first)
 assert second["items"] is not first["items"] and second["scan_key"] != first["scan_key"]
 t.load_config = lambda: {"source": "local", "base_branch": "auto", "env_branches": "uat"}
-assert t.scan_repo(info, prev=second)["envs"] == ["uat"]
+assert t.scan_repo(info, prev=second)["envs"] == ["uat", "production"]
+
+# a branch already on the base branch is reported for each environment that never got it
+t.load_config = lambda: {"source": "remote", "base_branch": "auto", "env_branches": "development,uat"}
+g("remote", "add", "origin", "nowhere")
+for ref, at in (("production", "feature"), ("shipped", "feature"), ("development", "development"), ("uat", "feature")):
+    g("update-ref", f"refs/remotes/origin/{ref}", g("rev-parse", at))
+rec = t.scan_repo(info)
+assert rec["base"] == "production" and rec["behind"] == {"shipped": ["development"]}, rec
 real_git = t.git
 def slow(repo, *a, **k):
     if "--cherry-pick" in a:
@@ -134,6 +142,27 @@ def slow(repo, *a, **k):
 t.git = slow
 assert "scan_key" not in t.scan_repo(info)  # a fallback result is never cached
 t.git = real_git
+
+# several base branches: work is pending until it is on all of them
+t.load_config = lambda: {"source": "remote", "base_branch": "production, live,absent", "env_branches": "uat,live"}
+g("checkout", "-q", "production"); g("branch", "live"); g("branch", "half"); g("branch", "both")
+g("checkout", "-q", "half"); half = commit("half"); g("checkout", "-q", "both"); commit("both")
+for b, srcs in (("production", ("half", "both")), ("live", ("both",))):
+    g("checkout", "-q", b)
+    for s in srcs:
+        g("merge", "-q", "--no-ff", "-m", "m", s)
+for ref in ("production", "live", "half", "both"):
+    g("update-ref", f"refs/remotes/origin/{ref}", g("rev-parse", ref))
+rec = t.scan_repo(info)
+assert rec["bases"] == ["production", "live"] and rec["envs"] == ["uat", "production", "live"], rec
+assert [i["on"] for i in rec["items"] if i["subject"] == "half"] == [["production"]], rec["items"]
+assert not [i for i in rec["items"] if i["subject"] == "both"], rec["items"]
+assert "both" in rec["merged_branches"] and "half" not in rec["merged_branches"], rec
+g("checkout", "-q", "live"); g("cherry-pick", "-n", half)
+open(os.path.join(e, "half"), "w").write("resolved differently"); g("add", "half"); g("commit", "-qC", half)
+g("update-ref", "refs/remotes/origin/live", g("rev-parse", "live"))
+assert not [i for i in t.scan_repo(info)["items"] if i["subject"] == "half"]
+assert t.merge_targets(e) == (["uat", "live", "production"], ["production", "live"])
 
 # merging: git merges in a throwaway worktree, the AI only fills in conflict blocks
 import re, time
@@ -223,6 +252,15 @@ j = merge("clean", "production")
 assert j["state"] == "review" and not j["files"] and "new.txt" in j["stat"], j
 t.cancel_merge({"id": job()["id"]})
 assert job()["state"] == "failed" and remote("production") == before and not os.path.exists(job()["_wt"])
+
+# ... unless the user allowed it: a clean merge then goes in one step, "always" still asks
+mcfg["merge_base_auto"] = True
+mcfg["merge_review"] = "always"
+assert merge("clean", "production")["state"] == "review"
+t.cancel_merge({"id": job()["id"]}); mcfg["merge_review"] = "conflicts"
+assert merge("clean", "production")["state"] == "done" and remote("production^1") == before
+subprocess.run(["git", "-C", origin, "update-ref", "refs/heads/production", before], check=True)
+mcfg.update(merge_base_auto=False, merge_review="risky")
 
 # delete/modify is left to a person
 assert "gone.txt" in merge("deleter", "uat")["error"]
@@ -409,6 +447,53 @@ assert t.run_agent("x", tmp, timeout=2) == "" and time.time() - began < 20
 assert t._edit_argv(t.AGENTS["claude"])[4] == "Read,Edit,Grep,Glob" and "workspace-write" in t._edit_argv(t.AGENTS["codex"])
 assert "" in t.AGENTS["claude"]["argv"] and "read-only" in t.AGENTS["codex"]["argv"]  # summaries stay tool-less
 t._queue, t.call_api = real_queue, real_api
+
+# cleanup: only branches on every base branch, and only as they were when listed
+mcfg.update(base_branch="production,live", env_branches="uat"); t._queue = lambda *a: None
+g("config", "core.hooksPath", "none")  # the hooks of the tests above
+g("fetch", "-q", "--prune", "origin"); g("checkout", "-q", "--detach", "origin/production")
+def feat(name, *into):
+    g("checkout", "-qB", name, "origin/production"); put(name + ".new", "x\n", name)
+    tip = g("rev-parse", "HEAD"); g("push", "-qf", "origin", name)
+    for b in into:
+        g("checkout", "-q", "--detach", f"origin/{b}"); g("merge", "-q", "--no-ff", "-m", "m", tip)
+        g("push", "-q", "origin", f"HEAD:refs/heads/{b}")
+    return tip
+g("push", "-q", "origin", "origin/production:refs/heads/live"); g("fetch", "-q", "origin")
+gone, moved = feat("gone", "live", "production"), feat("moved", "live", "production")
+feat("used", "live", "production"); feat("onlyprod", "production"); g("checkout", "-q", "used")
+bases, found = t._prunable(m)
+found = {b["branch"]: b for b in found}
+assert bases == ["production", "live"] and {"gone", "moved", "used"} <= set(found), found
+assert not {"onlyprod", "production", "live", "uat", "development"} & set(found), found
+assert found["gone"]["sha"] == found["gone"]["local"] == gone and found["gone"]["late"] == ["uat"] and not found["gone"]["empty"]
+assert found["used"]["local"] == ""  # checked out: the local copy is left alone
+want = [{"repo": "m", **{k: found[b][k] for k in ("branch", "sha", "local")}} for b in ("gone", "moved")]
+want += [{"repo": "m", "branch": b, "sha": g("rev-parse", b), "local": g("rev-parse", b)} for b in ("onlyprod", "production")]
+mcfg["base_branch"] = "production,live,absent"; assert t._prunable(m) == ([], [])  # not on all of them
+mcfg["base_branch"] = "production,live"
+other = os.path.join(tmp, "other")  # a teammate pushes to "moved" after the list was made
+subprocess.run(["git", "clone", "-q", "-b", "moved", origin, other], check=True, capture_output=True)
+subprocess.run(["git", "-C", other, "-c", "user.name=o", "-c", "user.email=o@o", "commit", "-q", "--allow-empty", "-m", "more"], check=True)
+subprocess.run(["git", "-C", other, "push", "-q", "origin", "moved"], check=True, capture_output=True)
+res = {r["branch"]: r["error"] for r in t.prune({"items": want})}
+assert res["gone"] == "" and all("not deleted" in res[b] for b in ("moved", "onlyprod", "production")), res
+left = g("ls-remote", "--heads", "origin")
+assert "refs/heads/gone" not in left and all(f"refs/heads/{b}" in left for b in ("moved", "onlyprod", "production", "live"))
+assert "gone" not in g("branch", "--format=%(refname:short)").split() and gone in open(t._DELETED_LOG).read()
+# a push that lands between our fetch and our delete is refused by the server
+now = {b["branch"]: b for b in t._prunable(m)[1]}["used"]
+real_must = t._must
+def late_push(repo, *a, **k):
+    out = real_must(repo, *a, **k)
+    if a[0] == "fetch":
+        subprocess.run(["git", "-C", origin, "update-ref", "refs/heads/used", moved], check=True)
+    return out
+t._must = late_push
+res = t.prune({"items": [{"repo": "m", "branch": "used", "sha": now["sha"], "local": ""}]})
+t._must = real_must
+assert res[0]["error"] and "refs/heads/used" in g("ls-remote", "--heads", "origin"), res
+t._queue = real_queue
 
 # a custom environment name is long-lived too, not one more feature branch
 os.makedirs(os.path.join(tmp, "custom"))

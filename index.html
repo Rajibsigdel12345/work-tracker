@@ -2,21 +2,20 @@
 <meta name="claude:viewport-fit-sides" content="cover">
 <title>Work Tracker</title>
 <meta name="wt-token" content="__WT_TOKEN__">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=IBM+Plex+Mono:wght@400;500&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<meta name="viewport" content="width=device-width,initial-scale=1">
 <link rel="stylesheet" href="app.css">
 
 <div class="app">
 <nav class="side" aria-label="Pages">
-  <div class="brand">Work<span>Tracker</span></div>
-  <button class="nav" data-page="overview" aria-pressed="true">Overview</button>
-  <button class="nav" data-page="branches" aria-pressed="false">Branches</button>
-  <button class="nav" data-page="services" aria-pressed="false">Services</button>
-  <button class="nav" data-page="activity" aria-pressed="false">Activity</button>
-  <button class="nav" data-page="history" aria-pressed="false">History</button>
-  <button class="nav" data-page="insights" aria-pressed="false">Insights</button>
-  <button class="nav" data-page="repo" aria-pressed="false">Repository</button>
-  <button class="nav" data-page="settings" aria-pressed="false">Settings</button>
+  <div class="brand">Work Tracker</div>
+  <button class="nav" data-page="overview" aria-pressed="true"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 13h6V4H4zM14 20h6V4h-6zM4 20h6v-3H4z"/></svg>Overview</button>
+  <button class="nav" data-page="branches" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4v10M6 14a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM18 4a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM18 10c0 4-4 5-9 6"/></svg>Branches</button>
+  <button class="nav" data-page="services" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9zM4 7.5l8 4.5 8-4.5M12 12v9"/></svg>Services</button>
+  <button class="nav" data-page="activity" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>Activity</button>
+  <button class="nav" data-page="history" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 7v5l3 2M4 12a8 8 0 1 0 2.5-5.8L4 8.5M4 4v4.5h4.5"/></svg>History</button>
+  <button class="nav" data-page="insights" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 18h6M10 21h4M12 3a6 6 0 0 0-3.5 10.9V15h7v-1.1A6 6 0 0 0 12 3z"/></svg>Insights</button>
+  <button class="nav" data-page="repo" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h6l2 2h10v11H3z"/></svg>Repository</button>
+  <button class="nav" data-page="settings" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h2M10 17h10M16 5v4M8 15v4"/></svg>Settings</button>
   <div class="sidefoot"><span id="liveDot" class="livedot off"></span><span id="liveTxt"></span><span id="ver"></span></div>
   <button class="nav" id="mgNav" style="display:none"></button>
   <button class="nav" id="updBtn">Check for updates</button>
@@ -44,14 +43,15 @@
   </select>
   <select id="authorSel" aria-label="Filter by author"><option value="">All authors</option></select>
   <select id="brSel" aria-label="Filter by branch"><option value="">All branches</option></select>
-  <input id="q" type="search" placeholder="Filter services or work items…" aria-label="Filter services or work items">
+  <input id="q" type="search" placeholder="Filter services or work items…  ( / )" aria-label="Filter services or work items">
 </div>
 <div class="bar">
   <button id="unmergedOnly" aria-pressed="true">Has unmerged work</button>
   <button id="dirtyOnly" aria-pressed="false">Uncommitted only</button>
   <button id="expandAll" aria-pressed="false">Expand all</button>
   <span class="spacer"></span>
-  <button id="copyBtn" title="Copy a work.md-style text summary of what the filters show">📋 Copy summary</button>
+  <button id="pruneBtn" title="Delete branches that are already on every base branch">Clean up merged branches</button>
+  <button id="copyBtn" title="Copy a work.md-style text summary of what the filters show">Copy summary</button>
   <button id="clearBtn" class="miniBtn" title="Reset all filters">✕ Clear</button>
 </div>
 </div>
@@ -94,12 +94,12 @@
     <label style="display:flex;flex-direction:column;gap:4px;font-size:.8rem;color:var(--muted)">Analyse
       <select id="cfgSource" title="Remote: fetch origin and look at what is pushed. Local: also include local-only branches." style="background:var(--card);border:1px solid var(--line);border-radius:8px;color:var(--fg);font:inherit;font-size:.85rem;padding:8px 10px"><option value="remote">Remote (origin, fetched)</option><option value="local">Local + remote (also unpushed work)</option></select>
     </label>
-    <label style="display:flex;flex-direction:column;gap:4px;font-size:.8rem;color:var(--muted)">Base branch
-      <input id="cfgBase" placeholder="auto" size="12" style="background:var(--card);border:1px solid var(--line);border-radius:8px;color:var(--fg);font:inherit;font-size:.85rem;padding:8px 10px" title="auto = production, else main, else master">
+    <label style="display:flex;flex-direction:column;gap:4px;font-size:.8rem;color:var(--muted)">Base branches (comma-separated)
+      <input id="cfgBase" placeholder="auto" size="24" style="background:var(--card);border:1px solid var(--line);border-radius:8px;color:var(--fg);font:inherit;font-size:.85rem;padding:8px 10px" title="The deployed branches, e.g. production, production-eu. Work is pending until it is on all of them. auto = production, else main, else master">
     </label>
-    <button id="cfgSave">Save settings</button>
+    <button id="cfgSave" class="primary">Save settings</button>
     <button id="cfgTest" title="Save, then send the chosen AI a one-word request">Save &amp; test AI</button>
-    <button id="analyzeAll">▶ Analyze now</button>
+    <button id="analyzeAll">Analyze now</button>
     <button id="cfgHooks" title="Adds post-commit, post-merge and pre-push git hooks to the tracked repos so a commit, merge or push refreshes the tracker">Install git hooks</button>
   </div>
   <div id="apiBox" hidden style="display:flex;gap:10px;flex-wrap:wrap;align-items:end;margin-top:10px">
@@ -140,8 +140,9 @@
     <div>Merging: click a branch's <b>uat 8/9</b> or <b>not on …</b> chip to merge it there.</div>
     <label style="display:flex;gap:8px;align-items:center;margin-top:8px"><input id="cfgMergeAi" type="checkbox"> Let the chosen AI resolve merge conflicts (sends it the conflicting code)</label>
     <label style="display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap">Ask me before pushing a merge
-      <select id="cfgMergeReview" style="background:var(--card);border:1px solid var(--line);border-radius:8px;color:var(--fg);font:inherit;font-size:.85rem;padding:8px 10px"><option value="always">Always</option><option value="conflicts">Only if there were conflicts</option><option value="risky">Only if a resolution looks doubtful</option></select>
-      Merges into the base branch always ask.</label>
+      <select id="cfgMergeReview" style="background:var(--card);border:1px solid var(--line);border-radius:8px;color:var(--fg);font:inherit;font-size:.85rem;padding:8px 10px"><option value="always">Always</option><option value="conflicts">Only if there were conflicts (clean merges are pushed right away)</option><option value="risky">Only if a resolution looks doubtful</option></select>
+      Merges into a base branch always ask, unless you allow it below.</label>
+    <label style="display:flex;gap:8px;align-items:center;margin-top:8px"><input id="cfgBaseAuto" type="checkbox"> Push clean merges into base branches without asking too (not when set to Always)</label>
     <label style="display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap">Services merged at the same time
       <input id="cfgMergeParallel" type="number" min="1" max="8" style="width:4.5em;background:var(--card);border:1px solid var(--line);border-radius:8px;color:var(--fg);font:inherit;font-size:.85rem;padding:8px 10px">
       Lower it if the computer gets slow. Merges in the same service always wait for each other.</label>
@@ -155,6 +156,9 @@
 
 <dialog id="actDlg"><div style="display:flex;justify-content:space-between;align-items:center"><b>Background tasks</b><button id="actClose" class="miniBtn">✕ Close</button></div><div id="actBody">Loading…</div></dialog>
 <dialog id="mergeDlg" aria-labelledby="mgTitle"><div style="display:flex;justify-content:space-between;align-items:center"><b id="mgTitle">Merge</b><button id="mgClose" class="miniBtn">✕ Close</button></div><div class="more">Merges the whole branch as pushed to origin, including other people's commits on it.</div><div id="mgList"></div><div id="mgStartErr" class="err" role="alert"></div><div id="mgJobs"></div><div id="mgJob"></div></dialog>
+<dialog id="pruneDlg" aria-labelledby="prTitle"><div style="display:flex;justify-content:space-between;align-items:center"><b id="prTitle">Clean up merged branches</b><button id="prClose" class="miniBtn">✕ Close</button></div><div id="prWhat" class="more"></div>
+<div class="bar"><input id="prQ" type="search" placeholder="Filter by branch, service or author…" aria-label="Filter merged branches"><button id="prSafe" class="miniBtn">Select all without a warning</button><button id="prGo" class="miniBtn" disabled>Nothing selected</button></div>
+<div id="prMsg" class="err" role="status" style="white-space:pre-wrap;overflow-wrap:anywhere"></div><div id="prList"></div></dialog>
 <dialog id="relDlg" aria-labelledby="relTitle"><b id="relTitle"></b><div id="relNotes"></div><div style="display:flex;gap:8px;flex-wrap:wrap"><button id="relGo" class="miniBtn"></button><button id="relClose" class="miniBtn"></button></div></dialog>
 <script src="work_status.js"></script>
 <script src="app.js"></script>

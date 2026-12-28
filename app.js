@@ -73,9 +73,28 @@ function lastDate(r){return r.items.reduce((m,i)=>i.date>m?i.date:m,"")}
 // branch views count it under EACH branch it appears on; service views group it under its
 // FIRST non-base branch (canonical). The UI labels both, so counts never look contradictory.
 function branchesOf(i){
+  if(i._b)return i._b; // asked for thousands of times per render
   const out=[];
   for(const b of (i.branches||[])){const nb=normBranch(b);if(!nb||BASES.has(nb)||out.includes(nb))continue;out.push(nb);}
-  return out;
+  return i._b=out;
+}
+// branch -> [[item, envs of its repo]], built once per render
+let brIndex=null;
+function pairsOf(b,af){
+  if(!brIndex){
+    brIndex=new Map();
+    for(const r of (DATA.repos||[]))for(const i of r.items)for(const n of branchesOf(i)){if(!brIndex.has(n))brIndex.set(n,[]);brIndex.get(n).push([i,r.envs]);}
+  }
+  const l=brIndex.get(b)||[];
+  return af?l.filter(([i])=>i.author===af):l;
+}
+// a card's rows are built when it is first opened: closed cards cost one line each
+let bodies=new Map();
+function lazy(html){const k=String(bodies.size);bodies.set(k,html);return k;}
+function fillCard(d){
+  const box=d.querySelector(".items[data-body]");if(!box)return;
+  const html=bodies.get(box.dataset.body);box.removeAttribute("data-body");
+  if(html)box.innerHTML=html();
 }
 function branchAgg(af){
   const map=new Map(),env=envFilter();
@@ -174,7 +193,7 @@ function renderOverview(){
   $("#ovIntegration").innerHTML=rows.length?`<div class="ovcard"><div class="ovhead">Cross-service branch integration<span class="hint">grouped by branch name across services — a shared name is not proof of shared history; click one to view it</span></div>`+
     rows.map(({b,e})=>`<div class="ovrow"><span class="nm" data-br="${esc(b)}" title="${esc(b)} — view this branch">${esc(b)}</span>
       <span class="sv">${Array.from(e.pend).sort().map(s=>`<span class="chip dirty" title="pending in ${esc(s)}">${esc(s)}</span>`).join("")}${Array.from(e.merged).sort().map(s=>`<span class="chip mergedchip" title="merged in ${esc(s)}">${esc(s)}</span>`).join("")}</span>
-      ${e.pend.size&&e.merged.size?'<span class="chip noprod">partial</span>':""}${e.pend.size?'<span>'+landed(repos.flatMap(r=>r.items.filter(i=>branchesOf(i).includes(b)).map(i=>[i,r.envs])),b)+'</span>':""}</div>`).join("")+"</div>":"";
+      ${e.pend.size&&e.merged.size?'<span class="chip noprod">partial</span>':""}${e.pend.size||repos.some(r=>(r.behind||{})[b])?'<span>'+landed(pairsOf(b,$("#authorSel").value),b)+'</span>':""}</div>`).join("")+"</div>":"";
   // recent activity: latest unmerged commits + commits already on production
   const acts=[];
   for(const r of repos){
@@ -198,8 +217,12 @@ function renderOverview(){
 function render(){
   (DATA&&DATA.long_lived||[]).forEach(b=>BASES.add(b));
   if(!DATA)return;
+  brIndex=null;bodies=new Map();
   BL=DATA.base_label||"production";
-  for(const r of (DATA.repos||[]))for(const e of (r.envs||[]))envOption(e);
+  for(const r of (DATA.repos||[])){
+    if(!r.bases&&r.base){r.bases=[r.base];r.envs=[...(r.envs||[]).filter(e=>e!==r.base),r.base];} // scanned by an older version
+    for(const e of (r.envs||[]))if(r.bases.length>1||!r.bases.includes(e))envOption(e); // nothing pending is on an only base
+  }
   $("#mergeSel").querySelector('[value="pending"]').textContent="Pending "+BL;
   $("#mergeSel").querySelector('[value="merged"]').textContent="Merged to "+BL;
   const all=DATA.repos||[];
@@ -230,18 +253,18 @@ function render(){
   // attention-required strip: problems worth seeing, derived from the scan itself
   const attn=[];
   const dRepos=repos.filter(r=>r.dirty);
-  if(dRepos.length)attn.push(`<span class="chip dirty" data-attn="dirty" title="${esc(dRepos.map(r=>r.name).join(', '))}">🖫 ${dRepos.length} repos with uncommitted changes</span>`);
+  if(dRepos.length)attn.push(`<span class="chip dirty" data-attn="dirty" title="${esc(dRepos.map(r=>r.name).join(', '))}">${dRepos.length} repos with uncommitted changes</span>`);
   // every failure field counts, not just error: a failed fetch or ref
   // enumeration must show up here too
   const eRepos=repos.filter(r=>r.error||r.fetch_error||r.refs_error||(r.failed_branches||[]).length);
   if(eRepos.length)attn.push(`<span class="chip noprod none" title="${esc(eRepos.map(r=>r.name+" ("+(r.error||r.fetch_error||r.refs_error||("branches: "+(r.failed_branches||[]).join(", ")))+")").join(', '))}">⚠ ${eRepos.length} scan problems</span>`);
   const old14=new Date(Date.now()-14*864e5).toISOString().slice(0,10);
   const aging=repos.filter(r=>r.items.length&&((r.items.reduce((m,i)=>(!m||i.date<m)?i.date:m,"")||"9")<old14));
-  if(aging.length)attn.push(`<span class="chip dirty none" title="${esc(aging.map(r=>r.name).join(', '))}">⏳ ${aging.length} repos with pending work older than 14 days</span>`);
+  if(aging.length)attn.push(`<span class="chip dirty none" title="${esc(aging.map(r=>r.name).join(', '))}">${aging.length} repos with pending work older than 14 days</span>`);
   const mBr=new Set();for(const r of repos)for(const b of (r.merged_branches||[]))mBr.add(b);
   const pendNow=new Set(branchAgg("").map(e=>e.name));
   const partial=Array.from(mBr).filter(b=>pendNow.has(b));
-  if(partial.length)attn.push(`<span class="chip none" title="${esc(partial.join(', '))}">⏷ ${partial.length} branches merged in some services but not others</span>`);
+  if(partial.length)attn.push(`<span class="chip none" title="${esc(partial.join(', '))}">${partial.length} branches merged in some services but not others</span>`);
   const atBox=$("#attn");atBox.hidden=!attn.length;atBox.innerHTML=attn.join("");
   const agg=branchAgg(af);
   const bsel=$("#brSel"),bprev=bsel.value;
@@ -272,14 +295,14 @@ function render(){
       <div class="more">A branch marked ⏳ is merged in some services but still has unmerged work in others (same-named branches are cut per service). Hover to see which; click to view them.</div>
       <div class="bsvcs">${mb.map(b=>pendSvcs[b]
         ?`<span class="chip dirty jumpbr" data-br="${esc(b)}" style="cursor:pointer" title="still unmerged in: ${esc(pendSvcs[b].join(', '))}">⏳ ${esc(b)} (${pendSvcs[b].length})</span>`
-        :`<span class="chip mergedchip">✓ ${esc(b)}</span>`).join(" ")}</div>
+        :`<span class="chip mergedchip">✓ ${esc(b)}</span>${landed([],b)}`).join(" ")}</div>
     </div></details>`;
   }
-  $("#branches").innerHTML=(showPending?branches.map(e=>branchCard(e,q)).join(""):"")+mergedBrHtml;
+  if(page==="branches")$("#branches").innerHTML=(showPending?branches.map(e=>branchCard(e,q)).join(""):"")+mergedBrHtml;
   $("#brhead").textContent=mv==="merged"?"Merged to "+BL:(mv==="all"?"Branches (pending + merged)":env?"Merged to "+env+", not yet on "+BL+" ("+branches.length+")":`Branches pending ${BL} (${branches.length})`);
   const mergedText=r=>(r.name+" "+(r.merged_recent||[]).map(i=>i.subject+" "+i.date).join(" ")).toLowerCase();
   const lastOf=r=>mv==="merged"?((r.merged_recent||[])[0]||{}).date||"":(lastDate(r)||((r.merged_recent||[])[0]||{}).date||"");
-  $("#list").innerHTML=repos
+  if(page==="services")$("#list").innerHTML=repos
     .filter(r=>mv==="merged"
       ?(r.merged_recent||[]).length
       :((!unmergedOnly&&!env)||r.items.length))
@@ -293,10 +316,10 @@ function render(){
   if(page==="overview")renderOverview();
   const shown=byBranch?Array.from($("#branches").children).length:Array.from($("#list").children).length;
   $("#empty").hidden=!["branches","services"].includes(page)||shown>0;
-  if(allExpanded)document.querySelectorAll(".svc").forEach(d=>d.open=true);
+  if(allExpanded)document.querySelectorAll(".svc").forEach(d=>{d.open=true;fillCard(d);});
   else for(const d of document.querySelectorAll("details.svc")){
     const h=d.querySelector("summary h2");
-    if(h&&openKeys.has((d.classList.contains("brcard")?"branch:":"service:")+h.textContent))d.open=true;
+    if(h&&openKeys.has((d.classList.contains("brcard")?"branch:":"service:")+h.textContent)){d.open=true;fillCard(d);}
   }
   // data-driven pages re-render here so a refresh (or the first load) updates the page
   // the user is actually on — not just Overview/branches/services
@@ -305,18 +328,23 @@ function render(){
   else if(page==="repo")renderRepoList();
   saveState();
 }
-// has this work reached development / uat yet? (it is all still pending the base branch)
+// already on the base branch, but this environment never got it: no pending commit shows that
+const isBehind=(r,br,env)=>((r.behind||{})[br]||[]).includes(env);
+// which environment and base branches has this work reached? (pending = missing from at least one base branch)
 // branch given: chips that are not complete open the merge dialog (repo narrows it to one service)
 function landed(pairs,branch,repo){ // [[item, envs of its repo]]
   const chip=(cls,text,title,env)=>branch?'<button type="button" class="chip mergeTo '+cls+'" data-br="'+esc(branch)+'" data-env="'+esc(env)+'" data-repo="'+esc(repo||"")+'" title="'+esc(title)+' — click to merge">'+esc(text)+"</button>"
     :'<span class="chip '+cls+'" title="'+esc(title)+'">'+esc(text)+"</span>";
   const tot={}, got={};
   for(const [i,envs] of pairs)for(const env of envs||[]){tot[env]=(tot[env]||0)+1;if((i.on||[]).includes(env))got[env]=(got[env]||0)+1;}
-  return Object.keys(tot).map(env=>{const n=got[env]||0,all=tot[env];
+  const late={};
+  if(branch)for(const r of (DATA.repos||[]))if(!repo||r.name===repo)for(const env of (r.behind||{})[branch]||[])late[env]=(late[env]||0)+1;
+  return Object.keys({...tot,...late}).map(env=>{const n=got[env]||0,all=tot[env]||0,l=late[env];
+    if(l){const s=l+(n<all?" more":"")+" service"+(l>1?"s":"");
+      return chip("dirty",n<all?(n?env+" "+n+"/"+all:"not on "+env)+" + "+s:"not on "+env+": "+s,(all?n+" of "+all+" pending commits are on "+env+"; ":"")+s+" have this branch on "+BL+" but not on "+env,env);}
     const [cls,text]=n===all?["mergedchip",env+" ✓"]:n?["dirty",env+" "+n+"/"+all]:["stash","not on "+env];
     const title=n+" of "+all+" commits are on "+env;
-    return n===all?'<span class="chip '+cls+'" title="'+esc(title)+'">'+esc(text)+"</span>":chip(cls,text,title,env);})
-    .concat(branch?[chip("stash","not on "+BL,"Not on the base branch yet","")]:[]).join(" ");
+    return n===all?'<span class="chip '+cls+'" title="'+esc(title)+'">'+esc(text)+"</span>":chip(cls,text,title,env);}).join(" ");
 }
 function branchCard(e,q){
   const svcs=Array.from(e.services).sort();
@@ -326,25 +354,22 @@ function branchCard(e,q){
   // freshness contract: the backend stores fp (sha-set hash) + covered shas,
   // not a date — a summary is stale when the branch's current sha set differs
   const cur=new Set();
-  for(const r of (DATA.repos||[]))for(const i of (r.items||[]))
-    if(i.mine&&i.branches&&i.branches.map(normBranch).includes(e.name))cur.add(i.sha);
+  for(const [i] of pairsOf(e.name))if(i.mine)cur.add(i.sha);
   const covB=new Set(bs.shas||[]), newN=[...cur].filter(s=>!covB.has(s)).length, stale=bs.summary&&newN>0;
   const summary=bs.summary?`<div class="brsummary"><span class="ai">✦ AI</span>${esc(bs.summary)}${stale?' <span class="chip dirty" title="The summary was written before these commits existed">summary outdated — '+newN+' new commit'+(newN>1?"s":"")+', re-analyze</span>':""}</div>`
     :`<div class="more">No overall summary yet — click "Analyze" to generate one.</div>`;
-  return `<details class="svc brcard"><summary>
-    <h2>${hilite(e.name,q)}</h2>
-    <span class="count ${e.count>60?"hot":""}">${e.count} commit${e.count===1?"":"s"}</span>
-    <span class="br">last commit ${esc(e.last||"?")}</span>
-    <span class="chip svcchip">${svcs.length} service${svcs.length>1?"s":""}</span>
-    ${landed((DATA.repos||[]).flatMap(r=>r.items.filter(i=>(!$("#authorSel").value||i.author===$("#authorSel").value)&&branchesOf(i).includes(e.name)).map(i=>[i,r.envs])),e.name)}
-  </summary><div class="items">
-    ${summary}
+  const body=()=>`${summary}
     <div class="bsvcs">${svcs.map(s=>`<span class="chip">${esc(s)}</span>`).join(" ")}
-      <button class="analyzeBtn" data-branch="${esc(e.name)}">▶ Analyze</button>
-      <button class="miniBtn copyItem" data-branch="${esc(e.name)}" title="Copy this branch's summary">📋 Copy</button></div>
+      <button class="analyzeBtn" data-branch="${esc(e.name)}">Analyze</button>
+      <button class="miniBtn copyItem" data-branch="${esc(e.name)}" title="Copy this branch's summary">Copy</button></div>
     <div class="grouprows">${subs.map((s,idx)=>`<div class="it${idx>=5?" fold":""}"><span class="d">${esc(s.date)}</span><span class="t">${hilite(s.s,q)}</span></div>`).join("")}</div>
-    ${moreN>0?`<button class="moreBtn" data-left="${moreN}" data-step="10">Load more (+${Math.min(moreN,10)})</button>`:""}
-  </div></details>`;
+    ${moreN>0?`<button class="moreBtn" data-left="${moreN}" data-step="10">Load more (+${Math.min(moreN,10)})</button>`:""}`;
+  return `<details class="svc brcard"><summary>
+    <div class="top"><h2>${hilite(e.name,q)}</h2>
+      <span class="count ${e.count>60?"hot":""}">${e.count} commit${e.count===1?"":"s"}</span>
+      <span class="br" title="${esc(svcs.join(", "))}">${svcs.length} service${svcs.length>1?"s":""} · ${esc(e.last||"?")}</span></div>
+    <div class="envs">${landed(pairsOf(e.name,$("#authorSel").value),e.name)}</div>
+  </summary><div class="items" data-body="${lazy(body)}"></div></details>`;
 }
 function card(r,q,showMerged,bf){
   const chips=[];
@@ -353,6 +378,8 @@ function card(r,q,showMerged,bf){
   if(r.dirty)chips.push(`<span class="chip dirty" title="${r.dirty_unknown?"status query failed — unknown":"uncommitted files in the primary checkout"}">${r.dirty_unknown?"local changes unknown":r.dirty_count+" uncommitted"}</span>`);
   if(r.stash)chips.push(`<span class="chip stash">${r.stash} stashes</span>`);
   if(showMerged&&(r.merged_recent||[]).length)chips.push(`<span class="chip mergedchip">${r.merged_recent.length} on ${BL}</span>`);
+  const af=$("#authorSel").value;
+  const buildBody=()=>{
   let mergedHtml=showMerged&&((r.merged_recent||[]).length)?`<div class="brgroup">merged to ${BL}<span class="chip">${r.merged_recent.length}</span></div>
     <div class="grouprows">${(r.merged_recent||[]).map((i,idx)=>
     `<div class="it${idx>=10?" fold":""}"><span class="d">${esc(i.date)}</span><span class="t">${hilite(i.subject,q)} <span class="chip mergedchip">on ${BL}</span><span class="s">${esc(i.sha)}</span></span></div>`).join("")}</div>
@@ -385,24 +412,24 @@ function card(r,q,showMerged,bf){
       const stalePs=ps&&arr.some(i=>i.mine&&!covPs.has(i.sha));
       const head=ps&&canPair
         ?`<div class="brsummary"><span class="ai">✦ AI</span>${esc(ps.summary)}${stalePs?' <span class="chip dirty">outdated</span>':""}</div>`
-        :(canPair?`<button class="analyzeBtn pairBtn" data-repo="${esc(r.name)}" data-branch="${esc(k)}">▶ Analyze this branch in this service</button>`:"");
+        :(canPair?`<button class="analyzeBtn pairBtn" data-repo="${esc(r.name)}" data-branch="${esc(k)}">Analyze this branch in this service</button>`:"");
       const gok=grpOpen.has(r.name+"::"+k);
-      return `<div class="brgrp"><div class="brgroup tog" data-gk="${esc(r.name)}::${esc(k)}">${esc(k)}<span class="chip">${arr.length}</span> ${landed((DATA.repos.find(x=>x.name===r.name)||r).items.filter(i=>(!$("#authorSel").value||i.author===$("#authorSel").value)&&(branchesOf(i)[0]||"mixed / other branches")===k).map(i=>[i,r.envs]),canPair?k:"",r.name)}<span class="twist">${gok?"▾":"▸"}</span></div>${
+      return `<div class="brgrp"><div class="brgroup tog" data-gk="${esc(r.name)}::${esc(k)}">${esc(k)}<span class="chip">${arr.length}</span> ${landed((DATA.repos.find(x=>x.name===r.name)||r).items.filter(i=>(!af||i.author===af)&&(branchesOf(i)[0]||"mixed / other branches")===k).map(i=>[i,r.envs]),canPair?k:"",r.name)}<span class="twist">${gok?"▾":"▸"}</span></div>${
         head}<div class="grpbody"${gok?"":" hidden"}><div class="grouprows">${
         arr.map((i,idx)=>row(i,idx>=FOLD)).join("")}</div>${
         arr.length>FOLD?`<button class="moreBtn" data-left="${arr.length-FOLD}" data-step="${FOLD}">Load more (+${Math.min(arr.length-FOLD,FOLD)})</button>`:""}</div></div>`;
     }).join("");
   if(r.truncated)items+=`<div class="more">List capped — more commits exist than shown.</div>`;
   if(r.error)items=`<div class="err">Scan error: ${esc(r.error)}</div>`;
-  const body=(mergedHtml+items)||'<div class="more">Nothing here.</div>';
+  return `<div class="acts"><button class="miniBtn copyItem" data-svc="${esc(r.name)}">Copy this service's summary</button></div>`+
+    ((mergedHtml+items)||'<div class="more">Nothing here.</div>');
+  };
   return `<details class="svc"><summary>
-    <h2>${hilite(r.name,q)}</h2>
-    <span class="count ${r.items.length>60?"hot":""}">${r.items.length} unmerged</span>
-    <span class="br">${esc(r.branch||"(detached)")}${r.items.length?" · last "+esc(lastDate(r)):""}</span>
-    ${chips.join("")}
-  </summary><div class="items">
-    <div class="acts"><button class="miniBtn copyItem" data-svc="${esc(r.name)}">📋 Copy this service's summary</button></div>
-    ${body}</div></details>`;
+    <div class="top"><h2>${hilite(r.name,q)}</h2>
+      <span class="count ${r.items.length>60?"hot":""}">${r.items.length} unmerged</span>
+      <span class="br">${esc(r.branch||"(detached)")}${r.items.length?" · "+esc(lastDate(r)):""}</span></div>
+    ${chips.length?'<div class="envs">'+chips.join("")+"</div>":""}
+  </summary><div class="items" data-body="${lazy(buildBody)}"></div></details>`;
 }
 for(const id of ["unmergedOnly","dirtyOnly"])$("#"+id).addEventListener("click",e=>{
   const b=e.currentTarget;b.setAttribute("aria-pressed",b.getAttribute("aria-pressed")=="true"?"false":"true");render()});
@@ -463,6 +490,11 @@ $("#expandAll").addEventListener("click",e=>{allExpanded=!allExpanded;
   e.currentTarget.setAttribute("aria-pressed",allExpanded?"true":"false");
   document.querySelectorAll(".svc").forEach(d=>d.open=allExpanded)});
 // remember which cards are open across data refreshes and reloads
+document.addEventListener("toggle",e=>{if(e.target.open&&e.target.matches(".svc"))fillCard(e.target);},true);
+document.addEventListener("keydown",e=>{ // "/" jumps to the filter
+  if(e.key!=="/"||e.ctrlKey||e.metaKey||e.altKey||$("#barwrap").hidden||document.querySelector("dialog[open]")||e.target.closest("input,textarea,select"))return;
+  e.preventDefault();$("#q").focus();
+});
 document.addEventListener("toggle",e=>{
   const d=e.target;if(!d.classList||!d.classList.contains("svc"))return;
   const h=d.querySelector("summary h2");if(!h)return;
@@ -470,8 +502,8 @@ document.addEventListener("toggle",e=>{
   if(d.open)openKeys.add(key);else openKeys.delete(key);
   saveState();
 },true);
-async function post(url,body){
-  const ctl=new AbortController();const to=setTimeout(()=>ctl.abort(),10000);
+async function post(url,body,ms=10000){
+  const ctl=new AbortController();const to=setTimeout(()=>ctl.abort(),ms);
   try{
     const r=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json","X-Wt-Token":(document.querySelector('meta[name="wt-token"]')||{}).content||""},body:JSON.stringify(body||{}),signal:ctl.signal});
     let j;try{j=await r.json()}catch(e2){return{ok:false,error:"server returned HTTP "+r.status}}
@@ -606,7 +638,7 @@ async function renderHistory(){
   }catch(e){el.innerHTML='<div class="empty">Scan history unavailable — open via the Work Tracker server.</div>';}
 }
 // ---- root folder: browse with the in-page folder list ----
-let brParent=null,cfgRoot="",savedRoot="",savedFilter="";
+let brParent=null,cfgRoot="",savedRoot="",savedFilter="",savedBase="";
 function showRoot(){$("#cfgRootShown").textContent=cfgRoot||"(not set)";}
 async function loadRemotes(){
   if(!cfgRoot)return;
@@ -663,8 +695,8 @@ const mgDraft={}, mgIsOpen=j=>["queued","working","review","pushing"].includes(j
 const mgChip=j=>'<span class="chip '+(j.state==="done"?"mergedchip":j.state==="review"||j.state==="failed"?"dirty":"")+'">'+({queued:"waiting",working:"merging…",review:"needs your review",pushing:"pushing…",done:"pushed ✓",failed:"stopped"})[j.state]+'</span>';
 function mgRows(){ // services where this branch still has commits the target lacks
   const {br,env,repo}=mgCtx;
-  return ((DATA&&DATA.repos)||[]).filter(r=>!repo||r.name===repo).map(r=>({r,t:env||r.base})).filter(({r,t})=>
-    t&&(t===r.base||(r.envs||[]).includes(t))&&r.items.some(i=>branchesOf(i).includes(br)&&(t===r.base||!(i.on||[]).includes(t))));
+  return ((DATA&&DATA.repos)||[]).filter(r=>!repo||r.name===repo).map(r=>({r,t:env})).filter(({r,t})=>
+    (r.envs||[]).includes(t)&&(r.items.some(i=>branchesOf(i).includes(br)&&!(i.on||[]).includes(t))||isBehind(r,br,t)));
 }
 function mgList(){
   $("#mgTitle").textContent=mgCtx?"Merge "+mgCtx.br+(mgCtx.env?" into "+mgCtx.env:""):"Merges";
@@ -708,7 +740,7 @@ function mgShow(){
     (j.note?'<div class="err">'+esc(j.note)+'</div>':"")+
     (j.files.length?j.files.map((f,n)=>'<h4>'+esc(f.path)+' <button class="miniBtn mgEdit" data-f="'+n+'" title="Opens this file with its open conflicts marked">Open in editor</button> <button class="miniBtn mgResolve" data-f="'+n+'" title="After saving in the editor: use that version here">Resolve from editor</button></h4>'+(f.problem?'<div class="err">'+esc(f.problem)+'</div>':"")+f.hunks.map((h,i)=>mgHunk(h,n,i)).join("")).join(""):j.fix?'<h4>A commit hook blocked this merge. The AI made this fix and the hooks now pass:</h4>'+mgDiff(j.fix).replaceAll("<details>","<details open>"):'<div>No conflicts.</div>')+
     '<h4>'+(j.fix?"The whole merge":"Everything git merged by itself")+'</h4><pre>'+esc(j.stat||"nothing")+'</pre>'+mgDiff(j.diff)+''+
-    '<div id="mgErr" class="err" role="alert"></div><div><button id="mgApprove" class="miniBtn">Approve and push to origin/'+esc(j.target)+'</button> <button class="miniBtn mgCancel">Reject</button></div>';
+    '<div id="mgErr" class="err" role="alert"></div><div><button id="mgApprove" class="miniBtn primary">Approve and push to origin/'+esc(j.target)+'</button> <button class="miniBtn mgCancel">Reject</button></div>';
   else el.innerHTML="";
   const d=mgDraft[j.id];
   if(j.state==="review"&&d&&d.rev===j.rev)el.querySelectorAll("textarea").forEach(t=>{const x=(d.texts[t.dataset.f]||[])[t.dataset.h];if(x!=null){t.value=x;delete t.dataset.todo;}});
@@ -779,6 +811,49 @@ document.addEventListener("click",e=>{
   openMerge({br:b.dataset.br,env:b.dataset.env,repo:b.dataset.repo});
 },true);
 if(location.protocol!=="file:")mgPoll().then(()=>{if(mgBusy())openMerge(null);}); // a review survives a reload
+// ---- delete branches that are on every base branch ----
+const prDlg=$("#pruneDlg");let prArmed=false,prBusy=false;
+const prPicked=()=>[...prDlg.querySelectorAll(".prRow:not([hidden]) .prOne:checked")];
+function prSync(){ // any change asks for the second click again
+  prArmed=false;const n=prPicked().length,b=$("#prGo");
+  b.disabled=!n||prBusy;b.textContent=prBusy?"Deleting…":n?"Delete "+n+" branch"+(n>1?"es":""):"Nothing selected";
+  prDlg.querySelectorAll(".prRow").forEach(r=>{const o=[...r.querySelectorAll(".prOne")],k=o.filter(x=>x.checked).length,a=r.querySelector(".prAll");a.checked=k===o.length;a.indeterminate=k>0&&k<o.length;});
+}
+function prFilter(){
+  const q=$("#prQ").value.trim();
+  prDlg.querySelectorAll(".prRow").forEach(r=>{r.hidden=!matches(r.dataset.text,q);});prSync();
+}
+async function prLoad(){
+  $("#prList").innerHTML='<div class="more">Looking for merged branches…</div>';$("#prGo").disabled=true;
+  let d;try{d=await fetch("/api/prune",{cache:"no-store"}).then(r=>r.json());}catch(e){$("#prList").innerHTML='<div class="err">The tracker server did not answer.</div>';return;}
+  const by=new Map(),pend={};
+  for(const r of (DATA&&DATA.repos)||[])for(const i of r.items)for(const b of branchesOf(i))(pend[b]=pend[b]||new Set()).add(r.name);
+  for(const r of d.repos||[])for(const b of r.branches){if(!by.has(b.branch))by.set(b.branch,[]);by.get(b.branch).push({r,b});}
+  $("#prList").innerHTML=(d.repos||[]).filter(r=>r.error).map(r=>'<div class="err">'+esc(r.repo+": "+r.error)+'</div>').join("")+
+    ([...by].map(([name,l])=>{
+      const late=[...new Set(l.flatMap(x=>x.b.late))],still=[...(pend[name]||[])].filter(s=>!l.some(x=>x.r.repo===s)),empty=l.some(x=>x.b.empty);
+      const warn=(late.length?'<span class="chip dirty" title="'+esc(l.filter(x=>x.b.late.length).map(x=>x.r.repo+": "+x.b.late.join(", ")).join("; "))+'">not merged into '+esc(late.join(", "))+'</span>':"")+
+        (still.length?'<span class="chip dirty" title="'+esc(still.join(", "))+'">still pending in '+still.length+' other service'+(still.length>1?"s":"")+'</span>':"")+
+        (empty?'<span class="chip dirty" title="'+esc(l.filter(x=>x.b.empty).map(x=>x.r.repo).join(", "))+': no merge commit found, so it was either just created from a base branch or fast-forwarded into it">maybe brand new</span>':"");
+      return '<div class="ovrow prRow"'+(warn?"":' data-safe="1"')+' data-text="'+esc(name+" "+l.map(x=>x.r.repo+" "+x.b.who).join(" "))+'"><label><input type="checkbox" class="prAll"> <b>'+esc(name)+'</b></label>'+warn+'<div class="prSvcs">'+
+        l.map(({r,b})=>'<label title="'+esc("On "+r.bases.join(" and ")+". Last commit "+b.date+" by "+b.who)+'"><input type="checkbox" class="prOne" data-repo="'+esc(r.repo)+'" data-branch="'+esc(name)+'" data-sha="'+esc(b.sha)+'" data-local="'+esc(b.local)+'"> '+esc(r.repo)+' <span class="more">'+esc(b.date+" "+b.who+(b.sha?"":", only on this computer"))+'</span></label>').join("")+'</div></div>';
+    }).join("")||'<div class="more">No merged branches to clean up.</div>');
+  prFilter();
+}
+$("#pruneBtn").addEventListener("click",()=>{$("#prWhat").textContent="These branches are fully contained in "+BL+", so deleting them loses no commit. They are deleted from origin for everyone, and from this computer. Environment and base branches are never listed.";$("#prMsg").textContent="";if(!prDlg.open)prDlg.showModal();if(!prBusy)prLoad();});
+$("#prClose").addEventListener("click",()=>prDlg.close());
+$("#prQ").addEventListener("input",prFilter);
+$("#prSafe").addEventListener("click",()=>{prDlg.querySelectorAll('.prRow[data-safe]:not([hidden]) .prOne').forEach(x=>{x.checked=true;});prSync();});
+$("#prList").addEventListener("change",e=>{if(e.target.matches(".prAll"))e.target.closest(".prRow").querySelectorAll(".prOne").forEach(x=>{x.checked=e.target.checked;});prSync();});
+$("#prGo").addEventListener("click",async()=>{
+  const items=prPicked().map(x=>({repo:x.dataset.repo,branch:x.dataset.branch,sha:x.dataset.sha,local:x.dataset.local}));
+  if(!prArmed){prArmed=true;$("#prGo").textContent="Click again to delete "+items.length+" in "+new Set(items.map(i=>i.repo)).size+" service(s)";return;}
+  prBusy=true;prSync();
+  const r=await post("/api/prune",{items},900000),bad=(r.results||[]).filter(x=>x.error);
+  prBusy=false;
+  $("#prMsg").textContent=r.ok?[(r.results.length-bad.length)+" deleted."].concat(bad.map(x=>x.repo+" / "+x.branch+": "+x.error)).join("\n"):r.error;
+  prLoad();
+});
 // ---- workspaces ----
 async function loadWorkspaces(){
   try{
@@ -811,10 +886,11 @@ $("#cfgTest").addEventListener("click",async()=>{
 });
 $("#cfgSave").addEventListener("click",async()=>{
   const filt=$("#cfgRemote").value.trim();
-  const res=await post("/api/config",{agent:$("#cfgAgent").value,api_url:$("#cfgApiUrl").value.trim(),api_model:$("#cfgApiModel").value.trim(),api_key:$("#cfgApiKey").value,remote_filter:filt,base_branch:$("#cfgBase").value.trim(),merge_ai:$("#cfgMergeAi").checked,merge_review:$("#cfgMergeReview").value,merge_parallel:+$("#cfgMergeParallel").value,source:$("#cfgSource").value,root:cfgRoot});
+  const res=await post("/api/config",{agent:$("#cfgAgent").value,api_url:$("#cfgApiUrl").value.trim(),api_model:$("#cfgApiModel").value.trim(),api_key:$("#cfgApiKey").value,remote_filter:filt,base_branch:$("#cfgBase").value.trim(),merge_ai:$("#cfgMergeAi").checked,merge_base_auto:$("#cfgBaseAuto").checked,merge_review:$("#cfgMergeReview").value,merge_parallel:+$("#cfgMergeParallel").value,source:$("#cfgSource").value,root:cfgRoot});
   if(!res.ok){cfgMsg("Save failed: "+(res.error||"?"));return;}
-  const changed=cfgRoot!==savedRoot||filt!==savedFilter;savedRoot=cfgRoot;savedFilter=filt;
-  if(changed)$("#analyzeAll").click(); // new root / remote => scan it now
+  const base=$("#cfgBase").value.trim();
+  const changed=cfgRoot!==savedRoot||filt!==savedFilter||base!==savedBase;savedRoot=cfgRoot;savedFilter=filt;savedBase=base;
+  if(changed)$("#analyzeAll").click(); // new root / remote / base branches => scan it now
   else cfgMsg("Saved. New commits and scans will use these settings.");
 });
 let analyzePending=false;
@@ -879,9 +955,9 @@ async function loadConfig(){
     $("#agentsFound").textContent=found.length?"AI tools found on this computer: "+found.join(", "):"No AI command-line tool found; you can still use an HTTP API.";
     showApi();$("#cfgApiUrl").value=c.api_url||"";$("#cfgApiModel").value=c.api_model||"";
     $("#cfgApiKey").value="";$("#cfgApiKey").placeholder=c.has_key?"saved (leave blank to keep)":"not needed for local models";
-    $("#cfgRemote").value=c.remote_filter||"";$("#cfgBase").value=c.base_branch&&c.base_branch!=="auto"?c.base_branch:"";
+    $("#cfgRemote").value=c.remote_filter||"";$("#cfgBase").value=c.base_branch&&c.base_branch!=="auto"?c.base_branch:"";savedBase=$("#cfgBase").value;
     $("#cfgSource").value=c.source==="local"?"local":"remote";
-    $("#cfgMergeAi").checked=!!c.merge_ai;$("#cfgMergeReview").value=c.merge_review||"always";$("#cfgMergeParallel").value=c.merge_parallel||3;
+    $("#cfgMergeAi").checked=!!c.merge_ai;$("#cfgBaseAuto").checked=!!c.merge_base_auto;$("#cfgMergeReview").value=c.merge_review||"always";$("#cfgMergeParallel").value=c.merge_parallel||3;
     cfgRoot=savedRoot=c.root||"";savedFilter=c.remote_filter||"";showRoot();loadRemotes();
     $("#wsCur").textContent=c.workspace||"Default";
     document.title="Work Tracker"+(c.workspace?" — "+c.workspace:"");
@@ -1005,7 +1081,7 @@ if(location.protocol!=="file:"){
       if(!pr.ok)throw new Error("HTTP "+pr.status);
       const p=await pr.json();
       if(analyzePending&&(!p.state||p.state==="idle")){analyzePending=false;$("#analyzeAll").disabled=false;document.querySelectorAll(".analyzeBtn[disabled]").forEach(x=>{x.disabled=false;});cfgMsg("Analysis complete.");}
-      const fresh=Date.now()-new Date(p.ts.replace(" ","T")).getTime()<20*60*1000;
+      const fresh=Date.now()-new Date((p.ts||"").replace(" ","T")).getTime()<20*60*1000;
       if(p.state&&p.state!=="idle"&&fresh){
         c.hidden=false;c.classList.remove("off");
         c.textContent=(p.state==="running"?"⚙ analyzing "+p.current:
